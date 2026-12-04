@@ -1,0 +1,269 @@
+package execsys
+
+import (
+	"bytes"
+	"os"
+	"os/user"
+	"path/filepath"
+	"reflect"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+)
+
+func TestParseArgsStrict(t *testing.T) {
+	good := []struct {
+		args []string
+		op   string
+		ops  []string
+	}{
+		{[]string{"-proto", "1", "-op", "probe"}, "probe", nil},
+		{[]string{"-proto", "1", "-op", "pacman-upgrade"}, "pacman-upgrade", nil},
+		{[]string{"-proto", "1", "-op", "apt-upgrade"}, "apt-upgrade", nil},
+		{[]string{"-proto", "1", "-op", "pacman-deps", "--", "python>=3.12", "glibc>=1:2.39", "libfoo.so=2-64", "libFLAC.so=12-64", "libQt6Core.so"}, "pacman-deps", []string{"python>=3.12", "glibc>=1:2.39", "libfoo.so=2-64", "libFLAC.so=12-64", "libQt6Core.so"}},
+		{[]string{"-proto", "1", "-op", "pacman-remove", "--", "pkg-a", "pkg_b"}, "pacman-remove", []string{"pkg-a", "pkg_b"}},
+		{[]string{"-proto", "1", "-op", "pacman-install-aur", "--", "foo/foo-1.0-1-x86_64.pkg.tar.zst"}, "pacman-install-aur", []string{"foo/foo-1.0-1-x86_64.pkg.tar.zst"}},
+	}
+	for _, tc := range good {
+		got, err := ParseArgs(tc.args)
+		if err != nil {
+			t.Errorf("ParseArgs(%v) unexpected err: %v", tc.args, err)
+			continue
+		}
+		if got.Op != tc.op || !reflect.DeepEqual(got.Operands, tc.ops) {
+			t.Errorf("ParseArgs(%v) = %+v, want op=%s ops=%v", tc.args, got, tc.op, tc.ops)
+		}
+	}
+
+	bad := [][]string{
+		nil,
+		{"-op", "probe"},
+		{"-proto", "2", "-op", "probe"},
+		{"-proto", "1", "-op", "probe", "extra"},
+		{"-proto", "1", "-op", "pacman-upgrade", "--", "foo"},
+		// Repeated -op override attempt (must be rejected!).
+		{"-proto", "1", "-op", "pacman-deps", "-op", "pacman-upgrade", "--", "foo"},
+		{"-proto", "1", "-op", "pacman-deps", "foo"}, // missing --
+		{"-proto", "1", "-op", "pacman-deps", "--"},  // empty operands
+		{"-proto", "1", "-op", "pacman-deps", "--", "-Sy"},
+		{"-proto", "1", "-op", "pacman-remove", "--", "--noconfirm"},
+		{"-proto", "1", "-op", "pacman-install-aur", "--", "--overwrite=*"},
+		{"-proto", "1", "-op", "unknown"},
+	}
+	for _, args := range bad {
+		if got, err := ParseArgs(args); err == nil {
+			t.Errorf("ParseArgs(%v) succeeded with %+v, want error", args, got)
+		}
+	}
+}
+
+func fakeDeps(t *testing.T, home string) (Deps, *[][]string, *[]string) {
+	t.Helper()
+	uid := os.Getuid()
+	if uid == 0 {
+		uid = 1000
+	}
+	uidStr := strconv.Itoa(uid)
+	var calls [][]string
+	var envs []string
+	var out, errBuf bytes.Buffer
+	d := Deps{
+		GetEUID: func() int { return 0 },
+		Getenv: func(k string) string {
+			switch k {
+			case "SUDO_USER":
+				return "alice"
+			case "SUDO_UID":
+				return uidStr
+			}
+			return ""
+		},
+		LookupUID: func(id string) (*user.User, error) {
+			if id != uidStr {
+				return nil, user.UnknownUserIdError(0)
+			}
+			return &user.User{Uid: uidStr, Username: "alice", HomeDir: home}, nil
+		},
+		IsProxmox:    func() bool { return false },
+		StageBaseDir: t.TempDir(),
+		RunCmd: func(name string, args []string, extraEnv []string) error {
+			calls = append(calls, append([]string{name}, args...))
+			envs = append(envs, extraEnv...)
+			return nil
+		},
+		Stdout: &out,
+		Stderr: &errBuf,
+	}
+	return d, &calls, &envs
+}
+
+func TestRunOpsValidationAndCommands(t *testing.T) {
+	home := t.TempDir()
+	d, calls, envs := fakeDeps(t, home)
+
+	// Non-root must fail.
+	dNonRoot := d
+	dNonRoot.GetEUID = func() int { return 1000 }
+	if err := RunWithDeps([]string{"-proto", "1", "-op", "probe"}, dNonRoot); err == nil {
+		t.Fatal("expected error when euid != 0")
+	}
+
+	// Probe succeeds.
+	if err := RunWithDeps([]string{"-proto", "1", "-op", "probe"}, d); err != nil {
+		t.Fatalf("probe failed: %v", err)
+	}
+
+	// pacman-upgrade.
+	*calls = nil
+	if err := RunWithDeps([]string{"-proto", "1", "-op", "pacman-upgrade"}, d); err != nil {
+		t.Fatalf("pacman-upgrade: %v", err)
+	}
+	wantPac := [][]string{{"pacman", "-Syu", "--noconfirm"}}
+	if !reflect.DeepEqual(*calls, wantPac) {
+		t.Fatalf("calls = %v, want %v", *calls, wantPac)
+	}
+
+	// apt-upgrade on Debian/Ubuntu sets UCF/needrestart/dpkg flags.
+	*calls, *envs = nil, nil
+	if err := RunWithDeps([]string{"-proto", "1", "-op", "apt-upgrade"}, d); err != nil {
+		t.Fatalf("apt-upgrade: %v", err)
+	}
+	if len(*calls) != 2 || (*calls)[0][0] != "apt-get" || (*calls)[0][1] != "update" || (*calls)[0][2] != "--error-on=any" {
+		t.Fatalf("unexpected apt update call: %v", *calls)
+	}
+	if !strings.Contains(strings.Join((*calls)[1], " "), "--with-new-pkgs") || !strings.Contains(strings.Join((*calls)[1], " "), "DPkg::Lock::Timeout=120") {
+		t.Fatalf("unexpected apt upgrade call: %v", (*calls)[1])
+	}
+	envJoined := strings.Join(*envs, " ")
+	for _, want := range []string{"DEBIAN_FRONTEND=noninteractive", "UCF_FORCE_CONFFOLD=1", "NEEDRESTART_MODE=l"} {
+		if !strings.Contains(envJoined, want) {
+			t.Errorf("apt env missing %s in %q", want, envJoined)
+		}
+	}
+
+	// apt-upgrade refuses Proxmox.
+	dPVE := d
+	dPVE.IsProxmox = func() bool { return true }
+	if err := RunWithDeps([]string{"-proto", "1", "-op", "apt-upgrade"}, dPVE); err == nil || !strings.Contains(err.Error(), "Proxmox") {
+		t.Fatalf("expected Proxmox refusal, got %v", err)
+	}
+
+	// pacman-deps accepts versioned specs, uppercase .so sonames, and .probe sentinel.
+	*calls = nil
+	if err := RunWithDeps([]string{"-proto", "1", "-op", "pacman-deps", "--", ".probe"}, d); err != nil {
+		t.Fatalf("pacman-deps .probe failed: %v", err)
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("pacman-deps .probe must not invoke pacman, got %v", *calls)
+	}
+	if err := RunWithDeps([]string{"-proto", "1", "-op", "pacman-deps", "--", ".probe", "foo"}, d); err == nil {
+		t.Fatal("expected rejection for .probe mixed with real operand")
+	}
+	if err := RunWithDeps([]string{"-proto", "1", "-op", "pacman-deps", "--", "python>=3.12", "libfoo.so=2-64", "libQt6Core.so=6-64"}, d); err != nil {
+		t.Fatalf("pacman-deps valid: %v", err)
+	}
+	if err := RunWithDeps([]string{"-proto", "1", "-op", "pacman-deps", "--", "bad/pkg"}, d); err == nil {
+		t.Fatal("expected rejection for slash in dep spec")
+	}
+	if err := RunWithDeps([]string{"-proto", "1", "-op", "pacman-deps", "--", "a b"}, d); err == nil {
+		t.Fatal("expected rejection for space in dep spec")
+	}
+
+	// pacman-remove rejects versioned specs and invalid names.
+	*calls = nil
+	if err := RunWithDeps([]string{"-proto", "1", "-op", "pacman-remove", "--", "make-dep1"}, d); err != nil {
+		t.Fatalf("pacman-remove valid: %v", err)
+	}
+	if err := RunWithDeps([]string{"-proto", "1", "-op", "pacman-remove", "--", "foo>=1"}, d); err == nil {
+		t.Fatal("expected rejection for comparator in pacman-remove")
+	}
+}
+
+func TestRunPacmanInstallAURSecurity(t *testing.T) {
+	home := t.TempDir()
+	pkgDir := filepath.Join(home, ".cache", "aurlock", "pkg", "hello")
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	goodPkg := filepath.Join(pkgDir, "hello-1.0-1-x86_64.pkg.tar.zst")
+	if err := os.WriteFile(goodPkg, []byte("fake-pkg-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	d, calls, _ := fakeDeps(t, home)
+	var stagedSeen string
+	d.RunCmd = func(name string, args []string, extraEnv []string) error {
+		*calls = append(*calls, append([]string{name}, args...))
+		stagedSeen = args[len(args)-1]
+		data, err := os.ReadFile(stagedSeen)
+		if err != nil {
+			t.Errorf("staged file unreadable inside RunCmd: %v", err)
+		}
+		if string(data) != "fake-pkg-bytes" {
+			t.Errorf("staged content = %q", string(data))
+		}
+		return nil
+	}
+
+	// pacman-install-aur .probe succeeds without invoking pacman or reading files.
+	*calls = nil
+	if err := RunWithDeps([]string{"-proto", "1", "-op", "pacman-install-aur", "--", ".probe"}, d); err != nil {
+		t.Fatalf("pacman-install-aur .probe failed: %v", err)
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("pacman-install-aur .probe must not invoke pacman, got %v", *calls)
+	}
+
+	if err := RunWithDeps([]string{"-proto", "1", "-op", "pacman-install-aur", "--", "hello/hello-1.0-1-x86_64.pkg.tar.zst"}, d); err != nil {
+		t.Fatalf("valid install-aur failed: %v", err)
+	}
+	if _, err := os.Stat(stagedSeen); !os.IsNotExist(err) {
+		t.Errorf("staged file %s should be cleaned up after RunCmd", stagedSeen)
+	}
+
+	// Traversal / extra path segments rejected.
+	for _, bad := range []string{
+		"../outside.pkg.tar.zst",
+		"hello/../evil.pkg.tar.zst",
+		"a/b/c.pkg.tar.zst",
+		"hello/notapkg.tar.gz",
+	} {
+		if err := RunWithDeps([]string{"-proto", "1", "-op", "pacman-install-aur", "--", bad}, d); err == nil {
+			t.Errorf("expected rejection for %q", bad)
+		}
+	}
+
+	// Symlink to outside file rejected.
+	outside := filepath.Join(t.TempDir(), "evil.pkg.tar.zst")
+	_ = os.WriteFile(outside, []byte("evil"), 0o644)
+	symPath := filepath.Join(pkgDir, "sym-1.0-1-x86_64.pkg.tar.zst")
+	if err := os.Symlink(outside, symPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := RunWithDeps([]string{"-proto", "1", "-op", "pacman-install-aur", "--", "hello/sym-1.0-1-x86_64.pkg.tar.zst"}, d); err == nil {
+		t.Fatal("expected symlink AUR package to be rejected")
+	}
+
+	// FIFO rejected without hanging (O_NONBLOCK + IsRegular check).
+	fifoPath := filepath.Join(pkgDir, "fifo-1.0-1-x86_64.pkg.tar.zst")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := RunWithDeps([]string{"-proto", "1", "-op", "pacman-install-aur", "--", "hello/fifo-1.0-1-x86_64.pkg.tar.zst"}, d); err == nil {
+		t.Fatal("expected FIFO AUR package to be rejected")
+	}
+
+	// Symlinked ~/.cache escaping home rejected by homeRoot.OpenRoot.
+	escapeHome := t.TempDir()
+	outsideCache := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(outsideCache, "aurlock", "pkg", "hello"), 0o755)
+	_ = os.WriteFile(filepath.Join(outsideCache, "aurlock", "pkg", "hello", "hello-1.0-1-x86_64.pkg.tar.zst"), []byte("x"), 0o644)
+	if err := os.Symlink(outsideCache, filepath.Join(escapeHome, ".cache")); err != nil {
+		t.Fatal(err)
+	}
+	dEsc, _, _ := fakeDeps(t, escapeHome)
+	if err := RunWithDeps([]string{"-proto", "1", "-op", "pacman-install-aur", "--", "hello/hello-1.0-1-x86_64.pkg.tar.zst"}, dEsc); err == nil {
+		t.Fatal("expected symlinked ~/.cache escaping home to be rejected")
+	}
+}
