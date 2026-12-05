@@ -43,8 +43,10 @@ EOF
       exit 1
     fi
 
-    # Verify tend check --probe-sudo --json works cleanly.
+    # Verify tend check --probe-sudo --json works cleanly (zero-config default).
     out=$(su - tester -c "/usr/local/bin/tend check --probe-sudo --json")
+    echo "$out" | grep -q "\"schema_version\": 2"
+    echo "$out" | grep -q "\"tend_bin\": \"/usr/local/bin/tend\""
     echo "$out" | grep -q "\"os_backend\": \"apt\""
     echo "$out" | grep -q "\"sudo_ready\": true"
     echo "OK: '"$img"'"

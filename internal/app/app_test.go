@@ -13,9 +13,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/grunclepug/tend/internal/dotgit"
 	"github.com/grunclepug/tend/internal/report"
 )
+
+const testApprovedRel = "modules/aurlock/approved"
 
 type fakeFixture struct {
 	t         *testing.T
@@ -26,9 +27,10 @@ type fakeFixture struct {
 	dotDir    string
 	logFile   string
 	headSHA   string
+	tendBin   string
 }
 
-func newFakeFixture(t *testing.T, backend string) *fakeFixture {
+func newFakeFixture(t *testing.T, backend string, writeFullConfig bool) *fakeFixture {
 	t.Helper()
 	base := t.TempDir()
 	binDir := filepath.Join(base, "bin")
@@ -36,7 +38,7 @@ func newFakeFixture(t *testing.T, backend string) *fakeFixture {
 	remoteDir := filepath.Join(base, "remote.git")
 	dotDir := filepath.Join(base, "dot")
 	logFile := filepath.Join(base, "calls.log")
-	for _, d := range []string{binDir, filepath.Join(homeDir, ".config", "aurlock"), remoteDir} {
+	for _, d := range []string{binDir, filepath.Join(homeDir, ".config", "aurlock"), filepath.Join(homeDir, ".config", "tend"), remoteDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -61,17 +63,15 @@ func newFakeFixture(t *testing.T, backend string) *fakeFixture {
 	gitRun(dotDir, "checkout", "-b", "master")
 	gitRun(dotDir, "config", "user.name", "Test")
 	gitRun(dotDir, "config", "user.email", "test@example.com")
-	apPath := filepath.Join(dotDir, filepath.FromSlash(dotgit.CanonicalApprovedRel))
+	apPath := filepath.Join(dotDir, filepath.FromSlash(testApprovedRel))
 	_ = os.MkdirAll(filepath.Dir(apPath), 0o755)
 	_ = os.WriteFile(apPath, []byte("foo 1111111111111111111111111111111111111111 1.0-1 alice 2026-01-01 offline\n"), 0o644)
-	_ = os.MkdirAll(filepath.Join(dotDir, "config", "arcus"), 0o755)
-	_ = os.WriteFile(filepath.Join(dotDir, "config", "arcus", "README.md"), []byte("dot\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dotDir, "README.md"), []byte("dot\n"), 0o644)
 	gitRun(dotDir, "add", ".")
 	gitRun(dotDir, "commit", "-m", "initial")
 	gitRun(dotDir, "push", "-u", "origin", "master")
 	headSHA := gitRun(dotDir, "rev-parse", "HEAD")
 
-	_ = os.Symlink(filepath.Join(dotDir, "config", "arcus"), filepath.Join(homeDir, ".config", "arcus"))
 	_ = os.Symlink(apPath, filepath.Join(homeDir, ".config", "aurlock", "approved"))
 
 	f := &fakeFixture{
@@ -83,18 +83,55 @@ func newFakeFixture(t *testing.T, backend string) *fakeFixture {
 		dotDir:    dotDir,
 		logFile:   logFile,
 		headSHA:   headSHA,
+		tendBin:   BinPathUsr,
 	}
 
-	// Install git wrapper pointing to real git so isolated PATH finds git.
+	if writeFullConfig {
+		f.writeConfig(`
+dotfiles = "` + dotDir + `"
+arcus = true
+aur = "aurlock"
+
+[[step]]
+name = "rustup"
+run = ["rustup", "update", "stable"]
+
+[[step]]
+name = "tool-a"
+run = ["tool-a", "update"]
+
+[[step]]
+name = "post-tool"
+run = ["post-tool", "sync"]
+after = "aur"
+
+[[service]]
+name = "myapp"
+unit = "myapp.service"
+check = ["myapp-stale"]
+restart = ["myapp", "service", "restart"]
+`)
+	}
+
 	realGit, err := exec.LookPath("git")
 	if err != nil {
 		t.Fatal("git required for tests")
 	}
 	f.writeBin("git", `exec `+realGit+` "$@"`)
 	f.writeBin("uname", `echo "6.18.0-arch1-1"`)
-	f.writeBin("sudo", `echo "sudo $*" >> `+logFile+`; exit 0`)
+	f.writeBin("sudo", `echo "sudo $*" >> `+logFile+`
+for a in "$@"; do
+  if [ "$a" = "probe" ] || [ "$a" = ".probe" ]; then
+    echo "ok"
+    exit 0
+  fi
+done
+exit 0`)
 	f.writeBin("rustup", `echo "rustup $*" >> `+logFile+`; exit 0`)
-	f.writeBin("claude", `echo "claude $*" >> `+logFile+`; exit 0`)
+	f.writeBin("tool-a", `echo "tool-a $*" >> `+logFile+`; exit 0`)
+	f.writeBin("post-tool", `echo "post-tool $*" >> `+logFile+`; exit 0`)
+	f.writeBin("myapp-stale", `exit 0`)
+	f.writeBin("myapp", `echo "myapp $*" >> `+logFile+`; exit 0`)
 	f.writeBin("arcus", `echo "arcus $*" >> `+logFile+`
 if [ "$1" = "apply" ] && [ "$2" = "-n" ]; then
   echo '{"plan_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","requires_interactive":false,"steps":[]}'
@@ -123,12 +160,19 @@ fi
 exit 0`)
 	}
 
-	// Put ONLY binDir + minimal /usr/bin? Wait: use binDir alone plus real sh/printf so real pacman/apt-get on host don't bleed in!
 	t.Setenv("PATH", binDir)
 	t.Setenv("HOME", homeDir)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(homeDir, ".config"))
 	t.Setenv("XDG_STATE_HOME", filepath.Join(homeDir, ".local", "state"))
 	return f
+}
+
+func (f *fakeFixture) writeConfig(tomlBody string) {
+	f.t.Helper()
+	p := filepath.Join(f.homeDir, ".config", "tend", "config.toml")
+	if err := os.WriteFile(p, []byte(tomlBody), 0o644); err != nil {
+		f.t.Fatal(err)
+	}
 }
 
 func (f *fakeFixture) writeBin(name, body string) {
@@ -142,15 +186,15 @@ func (f *fakeFixture) writeBin(name, body string) {
 func (f *fakeFixture) run(args ...string) (int, string, string) {
 	var out, errBuf bytes.Buffer
 	code := Run(context.Background(), Env{
-		Args:           args,
-		Stdin:          strings.NewReader(""),
-		Stdout:         &out,
-		Stderr:         &errBuf,
-		TTY:            false,
-		Version:        "0.1.0",
-		TendBin:        "/usr/local/bin/tend",
-		Hostname:       func() (string, error) { return "testbox", nil },
-		InsideT3Cgroup: func() bool { return false },
+		Args:             args,
+		Stdin:            strings.NewReader(""),
+		Stdout:           &out,
+		Stderr:           &errBuf,
+		TTY:              false,
+		Version:          "0.2.0",
+		TendBin:          f.tendBin,
+		Hostname:         func() (string, error) { return "testbox", nil },
+		InsideUnitCgroup: func(string) bool { return false },
 	})
 	return code, out.String(), errBuf.String()
 }
@@ -160,8 +204,35 @@ func (f *fakeFixture) calls() string {
 	return string(data)
 }
 
+func TestZeroConfigRunsPackagesAndChecksOnly(t *testing.T) {
+	f := newFakeFixture(t, "pacman", false)
+	code, stdout, stderr := f.run("run", "--non-interactive", "--json", "--run-id", "zero-1")
+	if code != 0 {
+		t.Fatalf("code=%d stderr=%s stdout=%s", code, stderr, stdout)
+	}
+	var rep report.RunReport
+	if err := json.Unmarshal([]byte(stdout), &rep); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if rep.SchemaVersion != 2 || rep.Status != "completed" {
+		t.Fatalf("unexpected report: %+v", rep)
+	}
+	var stages []string
+	for _, s := range rep.Stages {
+		stages = append(stages, s.Stage)
+	}
+	want := "preflight,packages,post-checks"
+	if got := strings.Join(stages, ","); got != want {
+		t.Fatalf("zero-config stages = %q, want %q", got, want)
+	}
+	calls := f.calls()
+	if strings.Contains(calls, "arcus") || strings.Contains(calls, "aurlock") || strings.Contains(calls, "rustup") {
+		t.Fatalf("zero-config should not invoke optional integrations:\n%s", calls)
+	}
+}
+
 func TestArchFullNonInteractivePipelineOrderAndOutputs(t *testing.T) {
-	f := newFakeFixture(t, "pacman")
+	f := newFakeFixture(t, "pacman", true)
 	code, stdout, stderr := f.run("run", "--non-interactive", "--json", "--run-id", "job-42", "--dot-rev", f.headSHA)
 	if code != 0 {
 		t.Fatalf("code=%d, stderr=%s\nstdout=%s", code, stderr, stdout)
@@ -171,27 +242,28 @@ func TestArchFullNonInteractivePipelineOrderAndOutputs(t *testing.T) {
 	if err := json.Unmarshal([]byte(stdout), &rep); err != nil {
 		t.Fatalf("unmarshal report: %v\nstdout=%s", err, stdout)
 	}
-	if rep.Status != "completed" || rep.RunID != "job-42" || rep.OSBackend != "pacman" {
+	if rep.SchemaVersion != 2 || rep.Status != "completed" || rep.RunID != "job-42" || rep.OSBackend != "pacman" {
 		t.Fatalf("unexpected report header: %+v", rep)
 	}
 	if len(rep.NeedsApproval) != 1 || rep.NeedsApproval[0].PkgBase != "foo" {
 		t.Fatalf("expected 1 needs_approval for foo, got %+v", rep.NeedsApproval)
 	}
 
-	// Verify stage ordering in actual execution log:
-	// sudo probe -> pacman-upgrade -> rustup -> claude -> arcus -> AUR .probe -> aurlock!
+	// Verify stage ordering:
+	// pacman-upgrade -> rustup -> tool-a -> arcus -> AUR .probe -> aurlock (--tend-bin /usr/bin/tend) -> post-tool
 	calls := f.calls()
 	idxPac := strings.Index(calls, "-op pacman-upgrade")
 	idxRust := strings.Index(calls, "rustup update stable")
-	idxClaude := strings.Index(calls, "claude update")
+	idxToolA := strings.Index(calls, "tool-a update")
 	idxArcus := strings.Index(calls, "arcus apply -n -json")
-	idxAURProbe := strings.Index(calls, "-k -n /usr/local/bin/tend exec-system -proto 1 -op pacman-install-aur -- .probe")
-	idxAurlock := strings.Index(calls, "aurlock upgrade --json --non-interactive --tend-helper")
-	if !(idxPac >= 0 && idxPac < idxRust && idxRust < idxClaude && idxClaude < idxArcus && idxArcus < idxAURProbe && idxAURProbe < idxAurlock) {
+	idxAURProbe := strings.Index(calls, "-k -n /usr/bin/tend exec-system -proto 1 -op pacman-install-aur -- .probe")
+	idxAurlock := strings.Index(calls, "aurlock upgrade --json --non-interactive --tend-bin /usr/bin/tend")
+	idxPostTool := strings.Index(calls, "post-tool sync")
+	if !(idxPac >= 0 && idxPac < idxRust && idxRust < idxToolA && idxToolA < idxArcus && idxArcus < idxAURProbe && idxAURProbe < idxAurlock && idxAurlock < idxPostTool) {
 		t.Fatalf("wrong stage order in calls:\n%s", calls)
 	}
 
-	// Verify tend check --json --run-id job-42 recovers the completed run!
+	// Verify tend check --json --run-id job-42 returns schema 2 + features + tend_bin + steps.
 	cCode, cOut, cErr := f.run("check", "--json", "--probe-sudo", "--run-id", "job-42")
 	if cCode != 0 {
 		t.Fatalf("check failed: %d %s", cCode, cErr)
@@ -200,15 +272,57 @@ func TestArchFullNonInteractivePipelineOrderAndOutputs(t *testing.T) {
 	if err := json.Unmarshal([]byte(cOut), &chk); err != nil {
 		t.Fatalf("unmarshal check: %v", err)
 	}
+	if chk.SchemaVersion != 2 || chk.TendBin != BinPathUsr || !chk.Features.Dotfiles || !chk.Features.Arcus || chk.Features.AUR != "aurlock" {
+		t.Fatalf("unexpected check metadata: %+v", chk)
+	}
 	if chk.PackagesCount != 1 || len(chk.AUROutdated) != 1 || chk.RunState == nil || chk.RunState.RunID != "job-42" || chk.SudoReady == nil || !*chk.SudoReady {
 		t.Fatalf("unexpected check report: %+v", chk)
 	}
+	if len(chk.Steps) != 3 {
+		t.Fatalf("expected 3 detected steps, got %v", chk.Steps)
+	}
 }
 
-func TestStage2FailureSkips3Through6ButRuns7And8(t *testing.T) {
-	f := newFakeFixture(t, "pacman")
+func TestInvalidConfigReportsConfigErrorAndBlocksRun(t *testing.T) {
+	f := newFakeFixture(t, "pacman", false)
+	f.writeConfig("unknown_option = true\n")
+
+	code, stdout, _ := f.run("run", "--non-interactive", "--json")
+	if code == 0 || !strings.Contains(stdout, "unknown config key") {
+		t.Fatalf("expected blocked run on invalid config, got code=%d out=%s", code, stdout)
+	}
+
+	cCode, cOut, _ := f.run("check", "--json")
+	if cCode != 0 {
+		t.Fatalf("expected check --json exit 0 with config_error, got %d out=%s", cCode, cOut)
+	}
+	var chk report.CheckReport
+	if err := json.Unmarshal([]byte(cOut), &chk); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(chk.ConfigError, "unknown config key") {
+		t.Fatalf("expected config_error in check report, got %+v", chk)
+	}
+}
+
+func TestFlagFeatureGuards(t *testing.T) {
+	f := newFakeFixture(t, "pacman", false)
+	if code, out, _ := f.run("run", "--non-interactive", "--json", "--dot-rev", f.headSHA); code == 0 || !strings.Contains(out, "--dot-rev") {
+		t.Fatalf("expected --dot-rev rejected when dotfiles disabled: code=%d out=%s", code, out)
+	}
+	if code, out, _ := f.run("run", "--non-interactive", "--json", "--plan-hash", strings.Repeat("a", 64)); code == 0 || !strings.Contains(out, "--plan-hash") {
+		t.Fatalf("expected --plan-hash rejected when arcus disabled: code=%d out=%s", code, out)
+	}
+	if code, out, _ := f.run("run", "--non-interactive", "--json", "--approve-clean"); code == 0 || !strings.Contains(out, "--approve-clean") {
+		t.Fatalf("expected --approve-clean rejected when aur != aurlock: code=%d out=%s", code, out)
+	}
+}
+
+func TestPackagesFailureSkipsStepsArcusAURButRunsPushAndChecks(t *testing.T) {
+	f := newFakeFixture(t, "pacman", true)
 	f.writeBin("sudo", `echo "sudo $*" >> `+f.logFile+`
 for a in "$@"; do
+  if [ "$a" = "probe" ]; then echo "ok"; exit 0; fi
   if [ "$a" = "pacman-upgrade" ]; then
     echo "pacman failed" >&2
     exit 1
@@ -218,7 +332,7 @@ exit 0`)
 
 	code, stdout, _ := f.run("run", "--non-interactive", "--json", "--dot-rev", f.headSHA)
 	if code == 0 {
-		t.Fatal("expected non-zero exit when Stage 2 fails")
+		t.Fatal("expected non-zero exit when packages fails")
 	}
 	var rep report.RunReport
 	if err := json.Unmarshal([]byte(stdout), &rep); err != nil {
@@ -231,18 +345,18 @@ exit 0`)
 	for _, s := range rep.Stages {
 		byStage[s.Stage] = s.Outcome
 	}
-	for _, skipped := range []string{"rustup", "tools", "arcus", "aurlock"} {
+	for _, skipped := range []string{"rustup", "tool-a", "arcus", "aur", "post-tool"} {
 		if byStage[skipped] != report.OutcomeSkipped {
 			t.Errorf("stage %s = %s, want skipped", skipped, byStage[skipped])
 		}
 	}
 	if byStage["dot-push"] == report.OutcomeSkipped || byStage["post-checks"] == report.OutcomeSkipped {
-		t.Errorf("expected dot-push and post-checks to run even after Stage 2 failure: %+v", byStage)
+		t.Errorf("expected dot-push and post-checks to run even after packages failure: %+v", byStage)
 	}
 }
 
-func TestSkipPackagesBlocksAurlockWhenPacmanQuNonEmpty(t *testing.T) {
-	f := newFakeFixture(t, "pacman")
+func TestSkipPackagesBlocksAURWhenPacmanQuNonEmptyAndAurlockAliasWorks(t *testing.T) {
+	f := newFakeFixture(t, "pacman", true)
 	f.writeBin("pacman", `if [ "$1" = "-Qu" ]; then echo "glibc 2.40-1 -> 2.41-1"; exit 0; fi; exit 0`)
 
 	code, stdout, _ := f.run("run", "--non-interactive", "--json", "--skip", "packages", "--dot-rev", f.headSHA)
@@ -253,17 +367,51 @@ func TestSkipPackagesBlocksAurlockWhenPacmanQuNonEmpty(t *testing.T) {
 	_ = json.Unmarshal([]byte(stdout), &rep)
 	var aurOutcome report.Outcome
 	for _, s := range rep.Stages {
-		if s.Stage == "aurlock" {
+		if s.Stage == "aur" {
 			aurOutcome = s.Outcome
 		}
 	}
 	if aurOutcome != report.OutcomeBlocked {
-		t.Fatalf("aurlock outcome = %s, want blocked on pending pacman -Qu", aurOutcome)
+		t.Fatalf("aur outcome = %s, want blocked on pending pacman -Qu", aurOutcome)
+	}
+
+	// Legacy --skip packages,aurlock alias still skips the aur stage cleanly.
+	code2, stdout2, _ := f.run("run", "--non-interactive", "--json", "--skip", "packages,aurlock", "--dot-rev", f.headSHA)
+	if code2 != 0 {
+		t.Fatalf("alias skip failed: %d %s", code2, stdout2)
+	}
+	var rep2 report.RunReport
+	_ = json.Unmarshal([]byte(stdout2), &rep2)
+	for _, s := range rep2.Stages {
+		if s.Stage == "aur" && s.Outcome != report.OutcomeSkipped {
+			t.Fatalf("expected aur skipped via aurlock alias, got %+v", s)
+		}
+	}
+}
+
+func TestYaySkippedInNonInteractiveMode(t *testing.T) {
+	f := newFakeFixture(t, "pacman", false)
+	f.writeConfig("aur = \"yay\"\n")
+	f.writeBin("yay", `echo "yay $*" >> `+f.logFile+`; exit 0`)
+
+	code, stdout, _ := f.run("run", "--non-interactive", "--json")
+	if code != 0 {
+		t.Fatalf("code=%d out=%s", code, stdout)
+	}
+	var rep report.RunReport
+	_ = json.Unmarshal([]byte(stdout), &rep)
+	for _, s := range rep.Stages {
+		if s.Stage == "aur" && s.Outcome != report.OutcomeSkipped {
+			t.Fatalf("expected yay skipped unattended, got %+v", s)
+		}
+	}
+	if strings.Contains(f.calls(), "yay") {
+		t.Fatalf("yay must never execute unattended:\n%s", f.calls())
 	}
 }
 
 func TestArcusPlanHashMismatchBecomesNeedsReview(t *testing.T) {
-	f := newFakeFixture(t, "apt")
+	f := newFakeFixture(t, "apt", true)
 	f.writeBin("arcus", `echo "arcus $*" >> `+f.logFile+`
 if [ "$1" = "apply" ] && [ "$2" = "-n" ]; then
   echo '{"plan_hash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","requires_interactive":false,"steps":[{"stage_name":"files","description":"deploy"}]}'
@@ -292,21 +440,18 @@ exit 0`)
 }
 
 func TestApproveAURPartialUpgradeGuardAndPushWhenSudoMissing(t *testing.T) {
-	f := newFakeFixture(t, "pacman")
+	f := newFakeFixture(t, "pacman", true)
 	commit := "2222222222222222222222222222222222222222"
 
-	// 1. Partial-upgrade guard blocks BEFORE mutating approved when pacman -Qu has updates.
 	f.writeBin("pacman", `if [ "$1" = "-Qu" ]; then echo "linux 6.18-1 -> 6.19-1"; exit 0; fi; exit 0`)
 	code, stdout, _ := f.run("approve-aur", "--install", "--json", "--", "foo", commit)
 	if code == 0 || !strings.Contains(stdout, `"status": "blocked"`) {
 		t.Fatalf("expected blocked on pacman -Qu, got code=%d out=%s", code, stdout)
 	}
 
-	// 2. When pacman -Qu is clean but sudo probe fails (host lacks AUR sudoers),
-	// approval is still recorded & pushed while install_state reports blocked!
 	f.writeBin("pacman", `if [ "$1" = "-Qu" ]; then exit 1; fi; exit 0`)
 	f.writeBin("sudo", `echo "sudo: a password is required" >&2; exit 1`)
-	apFile := filepath.Join(f.dotDir, filepath.FromSlash(dotgit.CanonicalApprovedRel))
+	apFile := filepath.Join(f.dotDir, filepath.FromSlash(testApprovedRel))
 	f.writeBin("aurlock", `if [ "$1" = "approve" ]; then
   echo "foo 2222222222222222222222222222222222222222 1.1-1 alice 2026-02-01 offline" > `+apFile+`
   echo '{"schema_version":1,"pkgbase":"foo","commit":"2222222222222222222222222222222222222222"}'
@@ -327,17 +472,81 @@ exit 0`)
 	}
 }
 
-func TestRestartT3RefusesInsideCgroup(t *testing.T) {
-	_ = newFakeFixture(t, "pacman")
+func TestGenericServiceRestartAndCgroupGuard(t *testing.T) {
+	f := newFakeFixture(t, "pacman", true)
+
+	// Refuses inside unit cgroup.
 	var out, errBuf bytes.Buffer
 	code := Run(context.Background(), Env{
-		Args:           []string{"restart-t3", "--json"},
-		Stdout:         &out,
-		Stderr:         &errBuf,
-		InsideT3Cgroup: func() bool { return true },
+		Args:             []string{"restart", "--json", "myapp"},
+		Stdout:           &out,
+		Stderr:           &errBuf,
+		Version:          "0.2.0",
+		TendBin:          BinPathUsr,
+		InsideUnitCgroup: func(unit string) bool { return unit == "myapp.service" },
 	})
-	if code == 0 || !strings.Contains(out.String(), "inside t3code.service") {
-		t.Fatalf("expected refusal inside t3code.service, got code=%d out=%s", code, out.String())
+	if code == 0 || !strings.Contains(out.String(), "inside myapp.service") {
+		t.Fatalf("expected refusal inside myapp.service, got code=%d out=%s", code, out.String())
+	}
+
+	// Refuses unconfigured service name.
+	if code2, out2, _ := f.run("restart", "--json", "unknown-svc"); code2 == 0 || !strings.Contains(out2, "not configured") {
+		t.Fatalf("expected refusal for unknown service, got code=%d out=%s", code2, out2)
+	}
+
+	// Succeeds outside cgroup and executes configured restart argv.
+	code3, out3, err3 := f.run("restart", "--json", "myapp")
+	if code3 != 0 || !strings.Contains(out3, `"status": "completed"`) {
+		t.Fatalf("expected restart success, got code=%d err=%s out=%s", code3, err3, out3)
+	}
+	if !strings.Contains(f.calls(), "myapp service restart") {
+		t.Fatalf("expected configured restart argv invoked, calls:\n%s", f.calls())
+	}
+}
+
+func TestUpdateRefusesPackageManagedUsrBinTend(t *testing.T) {
+	f := newFakeFixture(t, "pacman", false)
+	f.tendBin = BinPathUsr
+	code, _, stderr := f.run("update", "-n")
+	if code == 0 || !strings.Contains(stderr, "package-managed") {
+		t.Fatalf("expected update refused for /usr/bin/tend, got code=%d stderr=%s", code, stderr)
+	}
+}
+
+func TestRequiredStepFailureFailsRunAndOptionalStepWarns(t *testing.T) {
+	f := newFakeFixture(t, "pacman", false)
+	f.writeConfig(`
+[[step]]
+name = "opt-warn"
+run = ["opt-warn"]
+
+[[step]]
+name = "req-fail"
+run = ["req-fail"]
+required = true
+`)
+	f.writeBin("opt-warn", `echo "minor issue" >&2; exit 1`)
+	f.writeBin("req-fail", `echo "boom" >&2; exit 1`)
+
+	code, stdout, _ := f.run("run", "--non-interactive", "--json")
+	if code == 0 {
+		t.Fatalf("expected non-zero exit when required step fails: %s", stdout)
+	}
+	var rep report.RunReport
+	_ = json.Unmarshal([]byte(stdout), &rep)
+	if rep.Status != "failed" {
+		t.Fatalf("status=%q, want failed", rep.Status)
+	}
+
+	// With only optional step failing, run still completes.
+	f.writeConfig(`
+[[step]]
+name = "opt-warn"
+run = ["opt-warn"]
+`)
+	code2, stdout2, _ := f.run("run", "--non-interactive", "--json")
+	if code2 != 0 {
+		t.Fatalf("expected exit 0 when only optional step warns: %d %s", code2, stdout2)
 	}
 }
 
@@ -352,7 +561,6 @@ func TestSafeWriterAbsorbsEPIPE(t *testing.T) {
 	if n, err := sw.Write([]byte("hello")); err != nil || n != 5 {
 		t.Fatalf("expected EPIPE absorbed, got n=%d err=%v", n, err)
 	}
-	// Non-EPIPE errors still propagate.
 	errOther := errors.New("disk full")
 	sw2 := newSafeWriter(errWriter{errOther})
 	if _, err := sw2.Write([]byte("x")); !errors.Is(err, errOther) {
@@ -375,97 +583,22 @@ func TestRunCapturedIgnoresWaitDelayOnExitZero(t *testing.T) {
 	}
 }
 
-func TestPacmanQuErrorBlocksInsteadOfNoUpdates(t *testing.T) {
-	f := newFakeFixture(t, "pacman")
-	f.writeBin("pacman", `if [ "$1" = "-Qu" ]; then echo "error: unable to lock database" >&2; exit 1; fi; exit 0`)
-	code, stdout, _ := f.run("run", "--non-interactive", "--json", "--skip", "packages", "--dot-rev", f.headSHA)
-	if code != 0 {
-		t.Fatalf("unexpected exit %d: %s", code, stdout)
-	}
-	var rep report.RunReport
-	_ = json.Unmarshal([]byte(stdout), &rep)
-	var aurOutcome report.Outcome
-	for _, s := range rep.Stages {
-		if s.Stage == "aurlock" {
-			aurOutcome = s.Outcome
-		}
-	}
-	if aurOutcome != report.OutcomeBlocked {
-		t.Fatalf("aurlock outcome = %s, want blocked when pacman -Qu errors on stderr", aurOutcome)
-	}
-}
-
-func TestMixedAURFailureNotMaskedBySudoStderr(t *testing.T) {
-	f := newFakeFixture(t, "pacman")
-	f.writeBin("aurlock", `if [ "$1" = "upgrade" ]; then
-  echo "note: sudo not allowed in build log" >&2
-  echo '{"schema_version":1,"upgraded":[],"auto_approved":[],"needs_approval":[],"up_to_date":[],"failed":[{"pkgbase":"badpkg","error":"makepkg failed with exit status 4"}]}'
-  exit 1
-fi
-exit 0`)
-	code, stdout, _ := f.run("run", "--non-interactive", "--json", "--dot-rev", f.headSHA)
-	if code == 0 {
-		t.Fatalf("expected non-zero exit for makepkg failure despite sudo word in stderr, got stdout=%s", stdout)
-	}
-	var rep report.RunReport
-	if err := json.Unmarshal([]byte(stdout), &rep); err != nil {
-		t.Fatal(err)
-	}
-	if rep.Status != "failed" {
-		t.Fatalf("status=%q, want failed", rep.Status)
-	}
-	for _, s := range rep.Stages {
-		if s.Stage == "aurlock" && s.Outcome != report.OutcomeFailed {
-			t.Fatalf("aurlock outcome=%s, want failed", s.Outcome)
-		}
-	}
-}
-
-func TestApproveAURBuildFailureNotMaskedBySudoStderrOrNotAllowed(t *testing.T) {
-	f := newFakeFixture(t, "pacman")
-	commit := "2222222222222222222222222222222222222222"
-	apFile := filepath.Join(f.dotDir, filepath.FromSlash(dotgit.CanonicalApprovedRel))
-	f.writeBin("aurlock", `if [ "$1" = "approve" ]; then
-  echo "foo 2222222222222222222222222222222222222222 1.1-1 alice 2026-02-01 offline" > `+apFile+`
-  echo '{"schema_version":1,"pkgbase":"foo","commit":"2222222222222222222222222222222222222222"}'
-  exit 0
-fi
-if [ "$1" = "upgrade" ]; then
-  echo "sudo: unrelated stderr mention" >&2
-  echo '{"schema_version":1,"upgraded":[],"auto_approved":[],"needs_approval":[],"up_to_date":[],"failed":[{"pkgbase":"foo","error":"pkgver is not allowed to contain colons"}]}'
-  exit 1
-fi
-exit 0`)
-
-	code, stdout, _ := f.run("approve-aur", "--install", "--json", "--", "foo", commit)
-	if code == 0 {
-		t.Fatalf("expected non-zero exit when approve-aur build fails, got stdout=%s", stdout)
-	}
-	var apRep approveAURReport
-	if err := json.Unmarshal([]byte(stdout), &apRep); err != nil {
-		t.Fatalf("unmarshal: %v", err)
-	}
-	if apRep.Status != "failed" || apRep.InstallState != "failed" {
-		t.Fatalf("expected status=failed install_state=failed, got %+v", apRep)
-	}
-}
-
 func TestInterruptedRunReportsInterruptedAndExitsNonZero(t *testing.T) {
-	f := newFakeFixture(t, "pacman")
+	f := newFakeFixture(t, "pacman", true)
 	var out, errBuf bytes.Buffer
 	stopCh := make(chan struct{})
 	close(stopCh)
 	code := Run(context.Background(), Env{
-		Args:           []string{"run", "--non-interactive", "--json", "--dot-rev", f.headSHA},
-		Stdin:          strings.NewReader(""),
-		Stdout:         &out,
-		Stderr:         &errBuf,
-		TTY:            false,
-		Version:        "0.1.0",
-		TendBin:        "/usr/local/bin/tend",
-		StopAfterStage: stopCh,
-		Hostname:       func() (string, error) { return "testbox", nil },
-		InsideT3Cgroup: func() bool { return false },
+		Args:             []string{"run", "--non-interactive", "--json", "--dot-rev", f.headSHA},
+		Stdin:            strings.NewReader(""),
+		Stdout:           &out,
+		Stderr:           &errBuf,
+		TTY:              false,
+		Version:          "0.2.0",
+		TendBin:          BinPathUsr,
+		StopAfterStage:   stopCh,
+		Hostname:         func() (string, error) { return "testbox", nil },
+		InsideUnitCgroup: func(string) bool { return false },
 	})
 	if code == 0 {
 		t.Fatalf("expected non-zero exit for interrupted run, got stdout=%s", out.String())

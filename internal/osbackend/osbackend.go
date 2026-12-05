@@ -1,5 +1,5 @@
 // Package osbackend detects the host's package backend (Arch pacman or
-// Debian/Ubuntu apt) and performs read-only update and health checks.
+// Debian/Ubuntu apt) and performs read-only update, service, and health checks.
 package osbackend
 
 import (
@@ -15,8 +15,10 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
+	"github.com/grunclepug/tend/internal/config"
 	"github.com/grunclepug/tend/internal/report"
 )
 
@@ -25,6 +27,16 @@ const (
 	BackendApt     = "apt"
 	BackendUnknown = "unknown"
 )
+
+// AdvisoryOpts configures which read-only advisories CheckAdvisories runs.
+type AdvisoryOpts struct {
+	IncludeOSChecks bool
+	IncludeArcus    bool // run `arcus doctor` + `arcus update -n` (post-checks during run; omitted in `tend check`)
+	ArcusEnabled    bool // whether arcus is enabled in config (for rebuild hints)
+	AURHelper       string
+	Services        []config.Service
+	DualBinaryWarn  string
+}
 
 // Detect identifies the host package manager and whether it is Proxmox VE.
 func Detect() (backend string, proxmox bool) {
@@ -87,7 +99,6 @@ func checkPacmanUpdates(ctx context.Context) ([]report.PackageUpdate, error) {
 	err := cmd.Run()
 	if err != nil {
 		var exitErr *exec.ExitError
-		// checkupdates exits 2 when there are zero pending updates.
 		if errors.As(err, &exitErr) && exitErr.ExitCode() == 2 && stdout.Len() == 0 {
 			return nil, nil
 		}
@@ -100,7 +111,6 @@ func checkPacmanUpdates(ctx context.Context) ([]report.PackageUpdate, error) {
 	var updates []report.PackageUpdate
 	sc := bufio.NewScanner(&stdout)
 	for sc.Scan() {
-		// Format: <name> <oldver> -> <newver>
 		f := strings.Fields(sc.Text())
 		if len(f) >= 4 && f[2] == "->" {
 			updates = append(updates, report.PackageUpdate{
@@ -146,7 +156,7 @@ func checkAptUpdates(ctx context.Context) ([]report.PackageUpdate, error) {
 	return updates, sc.Err()
 }
 
-// PacmanQuHasUpdates reports whether local pacman sync DB shows pending
+// PacmanQuHasUpdates reports whether the local pacman sync DB shows pending
 // upgrades (used as a cheap Arch partial-upgrade guard under --skip packages
 // or standalone approve-aur --install).
 func PacmanQuHasUpdates(ctx context.Context) (bool, error) {
@@ -173,13 +183,12 @@ func PacmanQuHasUpdates(ctx context.Context) (bool, error) {
 }
 
 // CheckAdvisories collects non-fatal post-check health advisories.
-// When includeArcus is false (used by `tend check`), arcus doctor and online
-// arcus release checks are omitted because `arcus status` already covers them.
-func CheckAdvisories(ctx context.Context, backend, home, xdgConfig string, includeArcus bool) report.Advisories {
+func CheckAdvisories(ctx context.Context, backend string, opts AdvisoryOpts) report.Advisories {
 	var adv report.Advisories
+	adv.DualBinaryWarning = opts.DualBinaryWarn
 
-	// 1. arcus doctor (read-only) + arcus release availability (Stage 8 only).
-	if includeArcus {
+	// 1. Optional arcus doctor + arcus release availability (during `tend run` when arcus = true).
+	if opts.IncludeArcus && opts.ArcusEnabled {
 		if _, err := exec.LookPath("arcus"); err == nil {
 			cmd := exec.CommandContext(ctx, "arcus", "doctor")
 			out, err := cmd.CombinedOutput()
@@ -207,29 +216,117 @@ func CheckAdvisories(ctx context.Context, backend, home, xdgConfig string, inclu
 	}
 
 	// 2. OS-specific config drift, rebuild, and reboot checks.
-	switch backend {
-	case BackendPacman:
-		adv.PacnewFiles = scanConfigDriftFiles("/etc", []string{".pacnew", ".pacsave"})
-		adv.RebuildPackages = checkRebuildArch(ctx)
-		if reboot, reason := checkArchKernelReboot(ctx); reboot {
-			adv.RebootRequired = true
-			adv.RebootReason = reason
-		}
-	case BackendApt:
-		adv.PacnewFiles = scanConfigDriftFiles("/etc", []string{".dpkg-dist", ".dpkg-new", ".ucf-dist"})
-		if _, err := os.Stat("/var/run/reboot-required"); err == nil {
-			adv.RebootRequired = true
-			adv.RebootReason = "/var/run/reboot-required present"
+	if opts.IncludeOSChecks {
+		switch backend {
+		case BackendPacman:
+			adv.PacnewFiles = scanConfigDriftFiles("/etc", []string{".pacnew", ".pacsave"})
+			adv.RebuildPackages = checkRebuildArch(ctx, opts.ArcusEnabled, opts.AURHelper)
+			if reboot, reason := checkArchKernelReboot(ctx); reboot {
+				adv.RebootRequired = true
+				adv.RebootReason = reason
+			}
+		case BackendApt:
+			adv.PacnewFiles = scanConfigDriftFiles("/etc", []string{".dpkg-dist", ".dpkg-new", ".ucf-dist"})
+			if _, err := os.Stat("/var/run/reboot-required"); err == nil {
+				adv.RebootRequired = true
+				adv.RebootReason = "/var/run/reboot-required present"
+			}
 		}
 	}
 
-	// 3. t3code.service drift check.
-	if have, want, drifted := CheckT3ServiceDrift(ctx, home, xdgConfig); drifted {
-		adv.T3RestartPending = true
-		adv.T3HaveVersion = have
-		adv.T3WantVersion = want
+	// 3. Configured watched-service drift checks.
+	if len(opts.Services) > 0 {
+		adv.ServicesPending = CheckServices(ctx, opts.Services)
 	}
 	return adv
+}
+
+// CheckServices runs each configured service's read-only check argv under a
+// short timeout. Exit 0 means current; exit 1 means restart pending (optional
+// first stdout line parsed as "have -> want" or stored as reason); any other
+// exit code or spawn failure is ignored so transient errors never trigger false
+// restart prompts.
+func CheckServices(ctx context.Context, services []config.Service) []report.ServicePending {
+	var pending []report.ServicePending
+	for _, svc := range services {
+		if len(svc.Check) == 0 {
+			continue
+		}
+		if _, err := exec.LookPath(svc.Check[0]); err != nil {
+			continue
+		}
+		cCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		cmd := exec.CommandContext(cCtx, svc.Check[0], svc.Check[1:]...)
+		cmd.Stdin = nil
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		cmd.WaitDelay = 2 * time.Second
+		cmd.Cancel = func() error {
+			if cmd.Process != nil {
+				if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM); err == nil {
+					return nil
+				}
+				return cmd.Process.Kill()
+			}
+			return nil
+		}
+		var stdout limitedBuffer
+		stdout.max = 4096
+		cmd.Stdout = &stdout
+		err := cmd.Run()
+		timedOut := cCtx.Err() != nil
+		cancel()
+		if err == nil || timedOut {
+			continue
+		}
+		if errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil {
+			if cmd.ProcessState.ExitCode() != 1 {
+				continue
+			}
+		} else {
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+				continue
+			}
+		}
+		item := report.ServicePending{
+			Name: svc.Name,
+			Unit: svc.Unit,
+		}
+		firstLine := ""
+		for line := range strings.Lines(stdout.buf.String()) {
+			t := report.SanitizeSummary(line, 160)
+			if t != "" {
+				firstLine = t
+				break
+			}
+		}
+		if have, want, ok := strings.Cut(firstLine, " -> "); ok {
+			item.HaveVersion = strings.TrimSpace(have)
+			item.WantVersion = strings.TrimSpace(want)
+		} else if firstLine != "" {
+			item.Reason = firstLine
+		} else {
+			item.Reason = "restart pending"
+		}
+		pending = append(pending, item)
+	}
+	return pending
+}
+
+type limitedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	if rem := l.max - l.buf.Len(); rem > 0 {
+		if len(p) > rem {
+			l.buf.Write(p[:rem])
+		} else {
+			l.buf.Write(p)
+		}
+	}
+	return len(p), nil
 }
 
 func countDoctorIssues(out string) int {
@@ -268,7 +365,7 @@ func scanConfigDriftFiles(root string, suffixes []string) []string {
 	return found
 }
 
-func checkRebuildArch(ctx context.Context) []report.RebuildItem {
+func checkRebuildArch(ctx context.Context, arcusEnabled bool, aurHelper string) []report.RebuildItem {
 	if _, err := exec.LookPath("checkrebuild"); err != nil {
 		return nil
 	}
@@ -283,9 +380,32 @@ func checkRebuildArch(ctx context.Context) []report.RebuildItem {
 			continue
 		}
 		kind, pkg := f[0], f[1]
-		hint := "arcus rebuild " + pkg
+		var hint string
 		if strings.EqualFold(kind, "foreign") {
-			hint = "aurlock install " + pkg + " (or arcus rebuild " + pkg + " for own builds)"
+			switch aurHelper {
+			case "aurlock":
+				hint = "aurlock install " + pkg
+				if arcusEnabled {
+					hint += " (or arcus rebuild " + pkg + " for own builds)"
+				}
+			case "yay", "paru":
+				hint = aurHelper + " -S --rebuild " + pkg
+				if arcusEnabled {
+					hint += " (or arcus rebuild " + pkg + " for own builds)"
+				}
+			default:
+				if arcusEnabled {
+					hint = "arcus rebuild " + pkg
+				} else {
+					hint = "rebuild " + pkg
+				}
+			}
+		} else {
+			if arcusEnabled {
+				hint = "arcus rebuild " + pkg
+			} else {
+				hint = "rebuild " + pkg
+			}
 		}
 		items = append(items, report.RebuildItem{Package: pkg, Hint: hint})
 	}
@@ -307,53 +427,44 @@ func checkArchKernelReboot(ctx context.Context) (bool, string) {
 	return false, ""
 }
 
-var t3ExecVersionRe = regexp.MustCompile(`^ExecStart=.*/runtime/versions/([^/\s]+)/t3`)
-
-// CheckT3ServiceDrift compares the version referenced in ~/.config/systemd/user/t3code.service
-// against `t3 --version`.
-func CheckT3ServiceDrift(ctx context.Context, home, xdgConfig string) (have, want string, drifted bool) {
-	if _, err := exec.LookPath("t3"); err != nil {
-		return "", "", false
+// InsideUnitCgroup reports whether the current process belongs to the exact
+// systemd unit named by unit (matching full cgroup path segments, never loose
+// substrings), preventing a service from restarting itself mid-turn.
+func InsideUnitCgroup(unit string) bool {
+	if unit == "" {
+		return false
 	}
-	if xdgConfig == "" {
-		xdgConfig = filepath.Join(home, ".config")
-	}
-	unitPath := filepath.Join(xdgConfig, "systemd", "user", "t3code.service")
-	data, err := os.ReadFile(unitPath)
-	if err != nil {
-		return "", "", false
-	}
-	for line := range strings.Lines(string(data)) {
-		if m := t3ExecVersionRe.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
-			have = m[1]
-			break
-		}
-	}
-	out, err := exec.CommandContext(ctx, "t3", "--version").Output()
-	if err != nil {
-		return have, "", false
-	}
-	raw := strings.TrimSpace(string(out))
-	if idx := strings.LastIndex(raw, "v"); idx >= 0 {
-		want = strings.TrimSpace(raw[idx+1:])
-	} else {
-		f := strings.Fields(raw)
-		if len(f) > 0 {
-			want = f[len(f)-1]
-		}
-	}
-	if want == "" || have == want {
-		return have, want, false
-	}
-	return have, want, true
-}
-
-// InsideT3ServiceCgroup reports whether the current process is running inside
-// t3code.service (where restarting t3code.service would kill this process).
-func InsideT3ServiceCgroup() bool {
 	data, err := os.ReadFile("/proc/self/cgroup")
 	if err != nil {
 		return false
 	}
-	return strings.Contains(string(data), "t3code.service")
+	return CgroupMatchesUnit(string(data), unit)
+}
+
+// CgroupMatchesUnit parses /proc/self/cgroup content and reports whether any
+// entry contains unit as an exact path segment.
+func CgroupMatchesUnit(cgroupText, unit string) bool {
+	if unit == "" {
+		return false
+	}
+	for line := range strings.Lines(cgroupText) {
+		line = strings.TrimSpace(line)
+		// Format: <hierarchy>:<controllers>:<path>
+		first := strings.IndexByte(line, ':')
+		if first < 0 {
+			continue
+		}
+		rest := line[first+1:]
+		second := strings.IndexByte(rest, ':')
+		if second < 0 {
+			continue
+		}
+		cgPath := rest[second+1:]
+		for seg := range strings.SplitSeq(cgPath, "/") {
+			if seg == unit {
+				return true
+			}
+		}
+	}
+	return false
 }

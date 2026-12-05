@@ -27,6 +27,14 @@ func main() {
 		os.Exit(0)
 	}
 
+	if os.Geteuid() == 0 {
+		allowAsRoot := len(os.Args) > 1 && (os.Args[1] == "version" || os.Args[1] == "-version" || os.Args[1] == "--version" || os.Args[1] == "help" || os.Args[1] == "-h" || os.Args[1] == "--help")
+		if !allowAsRoot {
+			fmt.Fprintln(os.Stderr, "tend: refusing to run as root (only 'tend exec-system' runs via sudo)")
+			os.Exit(1)
+		}
+	}
+
 	// Handle SIGINT/SIGTERM/SIGHUP/SIGPIPE via signal.Notify (never
 	// signal.Ignore, which inherits SIG_IGN into pacman/dpkg children).
 	// Interactive runs stop cleanly between stages on first SIGINT; a second

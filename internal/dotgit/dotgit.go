@@ -1,4 +1,4 @@
-// Package dotgit implements tend's safe dot-repository synchronization and
+// Package dotgit implements tend's safe dotfiles-repository synchronization and
 // deterministic 6-column aurlock/approved table merging.
 package dotgit
 
@@ -17,15 +17,13 @@ import (
 	"strings"
 )
 
-const CanonicalApprovedRel = "config/arcus/modules/aurlock/home/.config/aurlock/approved"
-
 var (
 	ErrApprovalConflict = errors.New("conflicting aurlock/approved entries require manual resolution")
-	ErrDotBlocked       = errors.New("dot repository blocked")
+	ErrDotBlocked       = errors.New("dotfiles repository blocked")
 	shaRe               = regexp.MustCompile(`^[0-9a-f]{40}$`)
 )
 
-// Repo represents the user's dot git checkout discovered from ~/.config/arcus.
+// Repo represents a configured dotfiles git checkout.
 type Repo struct {
 	Root        string
 	GitDir      string
@@ -33,44 +31,52 @@ type Repo struct {
 	Upstream    string // e.g. origin/master
 	Remote      string // e.g. origin
 	RemoteRef   string // e.g. master
-	ApprovedRel string
+	ApprovedRel string // slash-separated repo-relative path to aurlock approved file (empty if none)
 	Host        string
 	NonInteract bool
 }
 
-// Discover locates dot through ~/.config/arcus and verifies that
-// ~/.config/aurlock/approved (if present) points to the canonical tracked file.
-func Discover(ctx context.Context, home, xdgConfig, host string, nonInteract bool) (*Repo, error) {
+// Discover opens the git checkout at repoPath and, when resolveAurlockApproved
+// is true, checks whether <xdgConfig>/aurlock/approved resolves to a regular
+// file inside the repository so approval-only merges and pushes can run.
+func Discover(ctx context.Context, repoPath, home, xdgConfig, host string, resolveAurlockApproved, nonInteract bool) (*Repo, error) {
+	if strings.TrimSpace(repoPath) == "" {
+		return nil, fmt.Errorf("%w: dotfiles path is not configured", ErrDotBlocked)
+	}
 	if xdgConfig == "" {
 		xdgConfig = filepath.Join(home, ".config")
 	}
-	arcusCfg := filepath.Join(xdgConfig, "arcus")
-	out, err := runGit(ctx, arcusCfg, nonInteract, "rev-parse", "--show-toplevel")
+	out, err := runGit(ctx, repoPath, nonInteract, "rev-parse", "--show-toplevel")
 	if err != nil {
-		return nil, fmt.Errorf("cannot locate dot repo via %s: %w", arcusCfg, err)
+		return nil, fmt.Errorf("cannot locate dotfiles git repo at %s: %w", repoPath, err)
 	}
 	root := strings.TrimSpace(string(out))
-	rootReal, err := filepath.EvalSymlinks(root)
-	if err == nil {
+	if rootReal, err := filepath.EvalSymlinks(root); err == nil {
 		root = rootReal
 	}
 
-	// Verify ~/.config/aurlock/approved (when present) resolves to the canonical path inside dot.
-	approvedLink := filepath.Join(xdgConfig, "aurlock", "approved")
-	if _, lerr := os.Lstat(approvedLink); lerr == nil {
-		resolved, rerr := filepath.EvalSymlinks(approvedLink)
-		if rerr != nil {
-			return nil, fmt.Errorf("%w: cannot resolve %s: %v", ErrDotBlocked, approvedLink, rerr)
-		}
-		want := filepath.Join(root, filepath.FromSlash(CanonicalApprovedRel))
-		if filepath.Clean(resolved) != filepath.Clean(want) {
-			return nil, fmt.Errorf("%w: %s resolves to %s (expected %s)", ErrDotBlocked, approvedLink, resolved, want)
+	var approvedRel string
+	if resolveAurlockApproved {
+		approvedLink := filepath.Join(xdgConfig, "aurlock", "approved")
+		if _, lerr := os.Lstat(approvedLink); lerr == nil {
+			resolved, rerr := filepath.EvalSymlinks(approvedLink)
+			if rerr != nil {
+				return nil, fmt.Errorf("%w: cannot resolve %s: %v", ErrDotBlocked, approvedLink, rerr)
+			}
+			rel, relErr := filepath.Rel(root, filepath.Clean(resolved))
+			if relErr == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				slashRel := filepath.ToSlash(rel)
+				// Only treat it as repo-managed approvals when it is tracked by git.
+				if _, trackErr := runGit(ctx, root, nonInteract, "ls-files", "--error-unmatch", "--", ":(literal)"+slashRel); trackErr == nil {
+					approvedRel = slashRel
+				}
+			}
 		}
 	}
 
 	r := &Repo{
 		Root:        root,
-		ApprovedRel: CanonicalApprovedRel,
+		ApprovedRel: approvedRel,
 		Host:        host,
 		NonInteract: nonInteract,
 	}
@@ -80,19 +86,25 @@ func Discover(ctx context.Context, home, xdgConfig, host string, nonInteract boo
 	return r, nil
 }
 
-// Preflight verifies dot is on a tracked branch, has no rebase/merge in
-// progress, has no dirty files other than canonical approved, and has no merge
-// commits in the outgoing range.
+// HasTrackedApprovals reports whether this dotfiles checkout tracks aurlock's
+// resolved approvals file.
+func (r *Repo) HasTrackedApprovals() bool {
+	return r != nil && r.ApprovedRel != ""
+}
+
+// Preflight verifies the dotfiles repo is on a tracked branch, has no
+// rebase/merge in progress, has no dirty tracked files other than the tracked
+// approvals file (when configured), and has no merge commits in @{upstream}..HEAD.
 func (r *Repo) Preflight(ctx context.Context) error {
 	brOut, err := r.git(ctx, "symbolic-ref", "--short", "-q", "HEAD")
 	if err != nil {
-		return fmt.Errorf("%w: dot is not on a branch", ErrDotBlocked)
+		return fmt.Errorf("%w: dotfiles repo is not on a branch", ErrDotBlocked)
 	}
 	r.Branch = strings.TrimSpace(string(brOut))
 
 	upOut, err := r.git(ctx, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}")
 	if err != nil {
-		return fmt.Errorf("%w: dot branch %q has no upstream", ErrDotBlocked, r.Branch)
+		return fmt.Errorf("%w: dotfiles branch %q has no upstream", ErrDotBlocked, r.Branch)
 	}
 	r.Upstream = strings.TrimSpace(string(upOut))
 	if rem, ref, ok := strings.Cut(r.Upstream, "/"); ok {
@@ -125,7 +137,7 @@ func (r *Repo) Preflight(ctx context.Context) error {
 	if hasMerge, err := r.rangeHasMerge(ctx, "@{upstream}..HEAD"); err != nil {
 		return err
 	} else if hasMerge {
-		return fmt.Errorf("%w: unpushed merge commits in dot", ErrDotBlocked)
+		return fmt.Errorf("%w: unpushed merge commits in dotfiles repo", ErrDotBlocked)
 	}
 	return nil
 }
@@ -156,22 +168,28 @@ func (r *Repo) checkTrackedCleanExceptApproved(ctx context.Context) error {
 			}
 			continue
 		}
-		// Reject typechanges (e.g. regular file -> symlink) even on canonical approved!
+		// Reject typechanges (e.g. regular file -> symlink) even on approvals.
 		if xy[0] == 'T' || xy[1] == 'T' {
 			other = append(other, path+" (typechange)")
 			continue
 		}
-		if path != r.ApprovedRel {
+		if r.ApprovedRel == "" || path != r.ApprovedRel {
 			other = append(other, path)
 		}
 	}
 	if len(other) > 0 {
-		return fmt.Errorf("%w: uncommitted changes besides approvals: %s", ErrDotBlocked, strings.Join(other, ", "))
+		if r.ApprovedRel != "" {
+			return fmt.Errorf("%w: uncommitted changes besides approvals: %s", ErrDotBlocked, strings.Join(other, ", "))
+		}
+		return fmt.Errorf("%w: uncommitted tracked changes: %s", ErrDotBlocked, strings.Join(other, ", "))
 	}
 	return nil
 }
 
 func (r *Repo) verifyApprovedRegularFile() error {
+	if r.ApprovedRel == "" {
+		return nil
+	}
 	p := filepath.Join(r.Root, filepath.FromSlash(r.ApprovedRel))
 	lst, err := os.Lstat(p)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -186,7 +204,7 @@ func (r *Repo) verifyApprovedRegularFile() error {
 	return nil
 }
 
-// Head returns dot's current 40-hex HEAD SHA.
+// Head returns the dotfiles repo's current 40-hex HEAD SHA.
 func (r *Repo) Head(ctx context.Context) (string, error) {
 	out, err := r.git(ctx, "rev-parse", "HEAD")
 	if err != nil {
@@ -195,30 +213,33 @@ func (r *Repo) Head(ctx context.Context) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
-// CommitApprovals commits changes to canonical approved (if dirty).
+// CommitApprovals commits changes to the tracked approvals file (if dirty).
 // Returns true if a new commit was created.
 func (r *Repo) CommitApprovals(ctx context.Context, msg string) (bool, error) {
+	if r.ApprovedRel == "" {
+		return false, nil
+	}
 	if err := r.verifyApprovedRegularFile(); err != nil {
 		return false, err
 	}
-	// Check if approved has staged or unstaged diff vs HEAD.
-	if _, err := r.git(ctx, "diff", "--quiet", "HEAD", "--", r.ApprovedRel); err == nil {
+	litPath := ":(literal)" + r.ApprovedRel
+	if _, err := r.git(ctx, "diff", "--quiet", "HEAD", "--", litPath); err == nil {
 		return false, nil
 	}
 	if msg == "" {
 		msg = fmt.Sprintf("aurlock: approvals (%s)", r.Host)
 	}
-	if _, err := r.git(ctx, "add", "--", r.ApprovedRel); err != nil {
+	if _, err := r.git(ctx, "add", "--", litPath); err != nil {
 		return false, err
 	}
-	if _, err := r.git(ctx, "commit", "-q", "-m", msg, "--", r.ApprovedRel); err != nil {
+	if _, err := r.git(ctx, "commit", "-q", "-m", msg, "--", litPath); err != nil {
 		return false, err
 	}
 	return true, nil
 }
 
-// PullInteractive commits local approvals and rebases onto upstream, resolving
-// approved-only conflicts deterministically via MergeApprovalsData.
+// PullInteractive commits local approvals (when tracked) and syncs onto upstream,
+// resolving approved-only conflicts deterministically via MergeApprovalsData.
 func (r *Repo) PullInteractive(ctx context.Context) (string, error) {
 	if _, err := r.CommitApprovals(ctx, ""); err != nil {
 		return "", fmt.Errorf("commit local approvals: %w", err)
@@ -240,10 +261,10 @@ func (r *Repo) PullInteractive(ctx context.Context) (string, error) {
 	return head, nil
 }
 
-// PullPinned performs non-interactive Stage 1 synchronization onto pinnedSHA:
-// fetches remote, verifies pinnedSHA is reachable from upstream, commits dirty
-// approved first, fast-forwards when ancestor, or replays approved-only local
-// commits via deterministic data merge.
+// PullPinned performs non-interactive synchronization onto pinnedSHA: fetches
+// remote, verifies pinnedSHA is reachable from upstream, commits dirty approved
+// first (when tracked), fast-forwards when ancestor, or replays approved-only
+// local commits via deterministic data merge.
 func (r *Repo) PullPinned(ctx context.Context, pinnedSHA string) (string, error) {
 	if !shaRe.MatchString(pinnedSHA) {
 		return "", fmt.Errorf("%w: invalid --dot-rev %q", ErrDotBlocked, pinnedSHA)
@@ -293,7 +314,6 @@ func (r *Repo) syncOntoTarget(ctx context.Context, targetSHA string, allowNonApp
 		return after, nil
 	}
 
-	// Check if ALL local commits not in targetSHA are non-merge approved-only commits.
 	localRange := targetSHA + ".." + head
 	hasMerge, err := r.rangeHasMerge(ctx, localRange)
 	if err != nil {
@@ -302,15 +322,18 @@ func (r *Repo) syncOntoTarget(ctx context.Context, targetSHA string, allowNonApp
 	if hasMerge {
 		return "", fmt.Errorf("%w: merge commits in local history", ErrDotBlocked)
 	}
-	onlyApproved, err := r.rangeTouchesOnlyApproved(ctx, localRange)
-	if err != nil {
-		return "", err
+
+	onlyApproved := false
+	if r.ApprovedRel != "" {
+		onlyApproved, err = r.rangeTouchesOnlyApproved(ctx, localRange)
+		if err != nil {
+			return "", err
+		}
 	}
 	if !onlyApproved {
 		if !allowNonApprovedRebase {
-			return "", fmt.Errorf("%w: local dot history diverged from %s with non-approval commits", ErrDotBlocked, targetSHA[:7])
+			return "", fmt.Errorf("%w: local dotfiles history diverged from %s", ErrDotBlocked, targetSHA[:7])
 		}
-		// Interactive mode: try standard git rebase; abort cleanly on conflict.
 		if _, err := r.git(ctx, "rebase", targetSHA); err != nil {
 			_, _ = r.git(ctx, "rebase", "--abort")
 			return "", fmt.Errorf("%w: rebase onto %s conflicted (aborted cleanly; resolve by hand)", ErrDotBlocked, targetSHA[:7])
@@ -318,7 +341,6 @@ func (r *Repo) syncOntoTarget(ctx context.Context, targetSHA string, allowNonApp
 		return r.Head(ctx)
 	}
 
-	// Local commits touch ONLY approved: replay via deterministic table data merge!
 	return r.replayApprovedOnto(ctx, head, targetSHA)
 }
 
@@ -346,9 +368,6 @@ func (r *Repo) replayApprovedOnto(ctx context.Context, localHead, targetSHA stri
 		return "", fmt.Errorf("%w: %v", ErrDotBlocked, err)
 	}
 
-	// Re-check that no unrelated tracked edits were made during the run before
-	// moving HEAD, and use `git reset --keep` so concurrent tracked edits are
-	// never destroyed.
 	if err := r.checkTrackedCleanExceptApproved(ctx); err != nil {
 		return "", err
 	}
@@ -371,17 +390,19 @@ func (r *Repo) replayApprovedOnto(ctx context.Context, localHead, targetSHA stri
 	return r.Head(ctx)
 }
 
-// PushResult describes Stage 7 dot-push outcome.
+// PushResult describes dot-push outcome.
 type PushResult struct {
 	Status  string // none, committed, pushed, push_skipped, push_failed
 	Message string
 }
 
-// PushApprovals commits canonical approved (if dirty) and pushes ONLY when
-// every unpushed commit is a non-merge commit touching ONLY canonical approved
-// as a regular file. Pushes the exact verified commit SHA (never mutable HEAD).
-// On non-FF rejection, retries ONLY if incoming remote commits touch ONLY approved.
+// PushApprovals commits the tracked approvals file (if dirty) and pushes ONLY
+// when every unpushed commit is a non-merge commit touching ONLY that regular
+// file. Pushes the exact verified commit SHA with an atomic CAS lease.
 func (r *Repo) PushApprovals(ctx context.Context, autoApproved bool) PushResult {
+	if r.ApprovedRel == "" {
+		return PushResult{Status: "none", Message: "no tracked approvals file in dotfiles repo"}
+	}
 	msg := fmt.Sprintf("aurlock: approvals (%s)", r.Host)
 	if autoApproved {
 		msg = fmt.Sprintf("aurlock: auto-approvals (%s)", r.Host)
@@ -394,8 +415,6 @@ func (r *Repo) PushApprovals(ctx context.Context, autoApproved bool) PushResult 
 	if err != nil {
 		return PushResult{Status: "push_failed", Message: err.Error()}
 	}
-	// Resolve the upstream tracking ref ONCE and bind both the history checks
-	// and the atomic push CAS lease to that exact immutable SHA.
 	oldUpstreamSHA, uerr := r.revParse(ctx, r.Upstream)
 	if uerr != nil {
 		return PushResult{Status: "push_failed", Message: uerr.Error()}
@@ -409,21 +428,16 @@ func (r *Repo) PushApprovals(ctx context.Context, autoApproved bool) PushResult 
 		return PushResult{Status: "none", Message: "nothing to push"}
 	}
 
-	// Strict guard: refuse merge commits or any commit touching files outside approved (or mode changes).
 	if hasMerge, err := r.rangeHasMerge(ctx, outRange); err != nil || hasMerge {
-		return PushResult{Status: "push_skipped", Message: "unpushed merge commits in dot; not pushing"}
+		return PushResult{Status: "push_skipped", Message: "unpushed merge commits in dotfiles repo; not pushing"}
 	}
 	onlyAp, err := r.rangeTouchesOnlyApproved(ctx, outRange)
 	if err != nil || !onlyAp {
-		return PushResult{Status: "push_skipped", Message: "dot has unpushed commits besides approvals; push manually"}
+		return PushResult{Status: "push_skipped", Message: "dotfiles repo has unpushed commits besides approvals; push manually"}
 	}
 
 	dstRef := "refs/heads/" + r.RemoteRef
 
-	// Atomic compare-and-swap fast-forward push: verify headSHA is a descendant of
-	// oldUpstreamSHA first, then push with --force-with-lease=<dstRef>:<oldUpstreamSHA>.
-	// Git's server-side CAS rejects the push atomically if the remote branch was
-	// rolled back, deleted, or advanced concurrently (no ls-remote TOCTOU window).
 	var pushErr error
 	if _, ffErr := r.git(ctx, "merge-base", "--is-ancestor", oldUpstreamSHA, headSHA); ffErr == nil {
 		_, pushErr = r.git(ctx, "push", "-q", "--no-follow-tags", "--force-with-lease="+dstRef+":"+oldUpstreamSHA, r.Remote, headSHA+":"+dstRef)
@@ -434,12 +448,6 @@ func (r *Repo) PushApprovals(ctx context.Context, autoApproved bool) PushResult 
 		pushErr = fmt.Errorf("non-fast-forward: local branch diverged from %s", oldUpstreamSHA[:min(7, len(oldUpstreamSHA))])
 	}
 
-	// Retry once on non-fast-forward / stale-lease ONLY if:
-	// 1. Local HEAD has not moved concurrently (curHead == headSHA),
-	// 2. Remote fast-forwarded from oldUpstreamSHA (no remote rollback/force-push),
-	// 3. Remote delta (oldUpstreamSHA..remSHA) has no merges & touches ONLY approved,
-	// 4. Local delta against remote (remSHA..curHead) has no merges & touches ONLY approved,
-	// 5. Replayed newHead is a strict descendant of remSHA and pushed with atomic CAS lease.
 	errStr := pushErr.Error()
 	if strings.Contains(errStr, "non-fast-forward") || strings.Contains(errStr, "fetch first") || strings.Contains(errStr, "stale info") || strings.Contains(errStr, "rejected") {
 		if _, ferr := r.git(ctx, "fetch", "-q", r.Remote); ferr == nil {
@@ -526,10 +534,6 @@ func sameRowExact(a, b approvalRow) bool {
 }
 
 // MergeApprovalsData merges 6-column aurlock/approved files cleanly as data.
-//   - Single-side change (add/modify/delete) -> take changed side.
-//   - Both sides changed same pkgbase to the same commit AND same network grant -> keep theirs.
-//   - Any other dual-side change (different commits, conflicting network grants,
-//     delete-vs-modify, add-vs-add with different data) -> fail closed with ErrApprovalConflict.
 func MergeApprovalsData(baseText, oursText, theirsText string) (string, error) {
 	_, baseRows, _, err := parseApprovalTable(baseText)
 	if err != nil {
@@ -555,7 +559,6 @@ func MergeApprovalsData(baseText, oursText, theirsText string) (string, error) {
 		keys[k] = true
 	}
 
-	// Compute desired final state per pkgbase.
 	final := map[string]approvalRow{}
 	deleted := map[string]bool{}
 	var conflicts []string
@@ -592,11 +595,9 @@ func MergeApprovalsData(baseText, oursText, theirsText string) (string, error) {
 				deleted[k] = true
 			}
 		default:
-			// Both sides changed k!
 			if !inO && !inT {
 				deleted[k] = true
 			} else if inO && inT && sameRowMeaning(oRow, tRow) {
-				// Same commit & same network grant (e.g. different approval date): keep target/theirs.
 				final[k] = tRow
 			} else {
 				conflicts = append(conflicts, k)
@@ -607,8 +608,6 @@ func MergeApprovalsData(baseText, oursText, theirsText string) (string, error) {
 		return "", fmt.Errorf("%w: %s", ErrApprovalConflict, strings.Join(conflicts, ", "))
 	}
 
-	// Render preserving target's comments and line order, updating modified rows
-	// in place and appending newly added local rows at the end.
 	emitted := map[string]bool{}
 	var outLines []string
 	for _, raw := range theirLines {
@@ -630,7 +629,6 @@ func MergeApprovalsData(baseText, oursText, theirsText string) (string, error) {
 			emitted[k] = true
 		}
 	}
-	// Append any rows added locally (preserving ourOrder, then theirOrder).
 	for _, k := range append(ourOrder, theirOrder...) {
 		if emitted[k] || deleted[k] {
 			continue
@@ -695,9 +693,9 @@ func (r *Repo) rangeHasMerge(ctx context.Context, revRange string) (bool, error)
 }
 
 func (r *Repo) rangeTouchesOnlyApproved(ctx context.Context, revRange string) (bool, error) {
-	// Inspect every commit individually with NUL-delimited raw mode+path records
-	// so neither filenames with whitespace/quotes nor symlink typechanges (120000)
-	// can ever slip past the approved-only guard.
+	if r.ApprovedRel == "" {
+		return false, nil
+	}
 	out, err := r.git(ctx, "-c", "core.quotePath=false", "log", "--format=", "--raw", "--no-renames", "-z", revRange)
 	if err != nil {
 		return false, err
@@ -711,7 +709,6 @@ func (r *Repo) rangeTouchesOnlyApproved(ctx context.Context, revRange string) (b
 		if !strings.HasPrefix(meta, ":") {
 			return false, nil
 		}
-		// Format: ":<oldMode> <newMode> <oldOID> <newOID> <status>" followed by NUL + path.
 		fields := strings.Fields(meta[1:])
 		if len(fields) < 5 || i+1 >= len(parts) {
 			return false, nil
@@ -722,7 +719,6 @@ func (r *Repo) rangeTouchesOnlyApproved(ctx context.Context, revRange string) (b
 		if p != r.ApprovedRel {
 			return false, nil
 		}
-		// Reject typechanges (e.g. regular file <-> symlink 120000) and non-regular modes.
 		if status != "M" && status != "A" {
 			return false, nil
 		}
@@ -768,7 +764,6 @@ func writeFileAtomic(dst string, data []byte, perm os.FileMode) error {
 func (r *Repo) showFileAt(ctx context.Context, rev, rel string) (string, error) {
 	out, err := r.git(ctx, "show", rev+":"+rel)
 	if err != nil {
-		// Missing approved file in an older commit is treated as empty table.
 		if strings.Contains(err.Error(), "does not exist") || strings.Contains(err.Error(), "exists on disk, but not in") || errors.Is(err, fs.ErrNotExist) {
 			return "", nil
 		}

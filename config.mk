@@ -1,12 +1,7 @@
-# tend version
-VERSION = 0.1.0
+APP      = tend
+VERSION  = 0.2.0
+PREFIX  ?= /usr/local
 
-# paths
-PREFIX = /usr/local
-
-# flags
-GOFLAGS = -trimpath
-LDFLAGS = -s -w -X main.Version=${VERSION}
-
-# compiler
-GO = go
+GO       = go
+GOFLAGS  = -trimpath
+LDFLAGS  = -s -w -X main.Version=$(VERSION)

@@ -15,14 +15,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/grunclepug/tend/internal/config"
 	"github.com/grunclepug/tend/internal/dotgit"
 	"github.com/grunclepug/tend/internal/lock"
 	"github.com/grunclepug/tend/internal/osbackend"
 	"github.com/grunclepug/tend/internal/report"
 )
 
-var validStages = []string{
-	"dot-pull", "packages", "rustup", "tools", "arcus", "aurlock", "dot-push", "post-checks", "t3-prompt",
+var builtinStages = []string{
+	"dot-pull", "packages", "arcus", "aur", "dot-push", "post-checks", "services",
 }
 
 type runOpts struct {
@@ -43,18 +44,25 @@ func (o runOpts) stageEnabled(name string) bool {
 	return !o.skip[name]
 }
 
-func parseStageList(raw string) (map[string]bool, error) {
+func parseStageList(raw string, cfg config.Config) (map[string]bool, error) {
 	out := map[string]bool{}
 	if strings.TrimSpace(raw) == "" {
 		return out, nil
+	}
+	valid := slices.Clone(builtinStages)
+	for _, s := range cfg.Steps {
+		valid = append(valid, s.Name)
 	}
 	for _, part := range strings.Split(raw, ",") {
 		p := strings.TrimSpace(part)
 		if p == "" {
 			continue
 		}
-		if !slices.Contains(validStages, p) {
-			return nil, fmt.Errorf("unknown stage %q (valid: %s)", p, strings.Join(validStages, ", "))
+		if p == "aurlock" {
+			p = "aur"
+		}
+		if !slices.Contains(valid, p) {
+			return nil, fmt.Errorf("unknown stage %q (valid: %s)", p, strings.Join(valid, ", "))
 		}
 		out[p] = true
 	}
@@ -80,36 +88,62 @@ func (r *runner) runCmd(ctx context.Context, args []string) int {
 	if fs.NArg() > 0 {
 		return r.emitRunError(opts.jsonOut, errors.New("run takes no positional arguments"))
 	}
-	var err error
-	if opts.only, err = parseStageList(onlyRaw); err != nil {
-		return r.emitRunError(opts.jsonOut, err)
-	}
-	if opts.skip, err = parseStageList(skipRaw); err != nil {
-		return r.emitRunError(opts.jsonOut, err)
-	}
 	if opts.jsonOut {
 		opts.nonInteractive = true
 	}
-	if opts.approveClean && !opts.nonInteractive {
-		return r.emitRunError(opts.jsonOut, errors.New("--approve-clean requires --non-interactive"))
+	explicitNonInteractive := opts.nonInteractive
+	if !r.env.TTY {
+		opts.nonInteractive = true
 	}
-	if opts.dotRev != "" && !validCommitRe.MatchString(opts.dotRev) {
-		return r.emitRunError(opts.jsonOut, fmt.Errorf("invalid --dot-rev %q", opts.dotRev))
+
+	// Load configuration once before any dotfiles pull so pulled changes apply
+	// on the next invocation rather than mutating the in-flight run.
+	cfg, cfgErr := config.Load(r.homeDir(), r.xdgConfig())
+	if cfgErr != nil {
+		return r.emitRunError(opts.jsonOut, cfgErr)
 	}
-	if opts.planHash != "" && !validPlanHash.MatchString(opts.planHash) {
-		return r.emitRunError(opts.jsonOut, fmt.Errorf("invalid --plan-hash %q", opts.planHash))
+
+	var err error
+	if opts.only, err = parseStageList(onlyRaw, cfg); err != nil {
+		return r.emitRunError(opts.jsonOut, err)
+	}
+	if opts.skip, err = parseStageList(skipRaw, cfg); err != nil {
+		return r.emitRunError(opts.jsonOut, err)
+	}
+	if opts.dotRev != "" {
+		if cfg.Dotfiles == "" {
+			return r.emitRunError(opts.jsonOut, errors.New("--dot-rev cannot be used when dotfiles is not configured"))
+		}
+		if !validCommitRe.MatchString(opts.dotRev) {
+			return r.emitRunError(opts.jsonOut, fmt.Errorf("invalid --dot-rev %q", opts.dotRev))
+		}
+	}
+	if opts.planHash != "" {
+		if !cfg.Arcus {
+			return r.emitRunError(opts.jsonOut, errors.New("--plan-hash cannot be used when arcus is not enabled"))
+		}
+		if !validPlanHash.MatchString(opts.planHash) {
+			return r.emitRunError(opts.jsonOut, fmt.Errorf("invalid --plan-hash %q", opts.planHash))
+		}
+	}
+	if opts.approveClean {
+		if !explicitNonInteractive {
+			return r.emitRunError(opts.jsonOut, errors.New("--approve-clean requires --non-interactive"))
+		}
+		if cfg.AUR != "aurlock" {
+			return r.emitRunError(opts.jsonOut, errors.New("--approve-clean requires aur = \"aurlock\" in config.toml"))
+		}
 	}
 	if opts.runID == "" {
 		opts.runID = genRunID(r.env.Now())
 	} else if !report.ValidRunID(opts.runID) {
 		return r.emitRunError(opts.jsonOut, fmt.Errorf("invalid --run-id %q", opts.runID))
 	}
-	if !opts.nonInteractive && !r.env.TTY {
-		// Safety: avoid hanging waiting on interactive stdin when no TTY is attached.
-		opts.nonInteractive = true
-	}
 
 	backend, proxmox := osbackend.Detect()
+	tendBin, _, dualWarn, binErr := r.resolveTendBin()
+
+	started := r.env.Now().UTC()
 	rep := report.RunReport{
 		SchemaVersion: report.SchemaVersion,
 		TendVersion:   r.env.Version,
@@ -117,244 +151,374 @@ func (r *runner) runCmd(ctx context.Context, args []string) int {
 		Host:          r.hostname(),
 		OSBackend:     backend,
 		Status:        "running",
-		StartedAt:     r.env.Now().UTC(),
-		Stages:        []report.StageResult{},
+		StartedAt:     started,
 		Approvals:     report.ApprovalSync{Status: "none"},
 	}
 
-	// Stage 0: preflight (acquire tend.lock, discover & verify dot, probe sudo if needed).
-	st0Start := r.env.Now()
+	// Stage 0: preflight (acquire tend.lock, verify optional dotfiles, probe sudo if needed).
+	preStart := r.env.Now()
 	lk, err := lock.Acquire(r.tendLockPath())
 	if err != nil {
 		rep.Status = "blocked"
+		now := r.env.Now().UTC()
+		rep.FinishedAt = &now
 		rep.Stages = append(rep.Stages, report.StageResult{
 			Stage:      "preflight",
 			Outcome:    report.OutcomeBlocked,
 			Summary:    err.Error(),
-			DurationMS: r.env.Now().Sub(st0Start).Milliseconds(),
+			DurationMS: r.env.Now().Sub(preStart).Milliseconds(),
 		})
-		return r.finishRun(opts, &rep, false)
+		return r.finishRun(opts, rep, false)
 	}
 	defer func() {
 		_ = lk.Close()
 		runtime.KeepAlive(lk)
 	}()
 
-	// Persist running state right after acquiring tend.lock so Backplane can
-	// observe active runs and reconcile disconnects via run_id.
 	_ = report.WriteRunState(r.tendStateDir(), rep)
 
-	repo, err := dotgit.Discover(ctx, r.homeDir(), r.xdgConfig(), rep.Host, opts.nonInteractive)
-	if err != nil {
-		outcome := report.OutcomeFailed
-		rep.Status = "failed"
-		if errors.Is(err, dotgit.ErrDotBlocked) {
-			outcome = report.OutcomeBlocked
-			rep.Status = "blocked"
+	var repo *dotgit.Repo
+	needDot := cfg.Dotfiles != "" && (opts.stageEnabled("dot-pull") || opts.stageEnabled("dot-push"))
+	if needDot {
+		repo, err = dotgit.Discover(ctx, cfg.Dotfiles, r.homeDir(), r.xdgConfig(), rep.Host, cfg.AUR == "aurlock", opts.nonInteractive)
+		if err != nil {
+			outcome := report.OutcomeFailed
+			status := "failed"
+			if errors.Is(err, dotgit.ErrDotBlocked) {
+				outcome = report.OutcomeBlocked
+				status = "blocked"
+			}
+			rep.Status = status
+			rep.Stages = append(rep.Stages, report.StageResult{
+				Stage:      "preflight",
+				Outcome:    outcome,
+				Summary:    err.Error(),
+				DurationMS: r.env.Now().Sub(preStart).Milliseconds(),
+			})
+			r.maybeRunPostChecks(ctx, opts, cfg, backend, dualWarn, &rep)
+			return r.finishRun(opts, rep, true)
 		}
-		rep.Stages = append(rep.Stages, report.StageResult{
-			Stage:      "preflight",
-			Outcome:    outcome,
-			Summary:    err.Error(),
-			DurationMS: r.env.Now().Sub(st0Start).Milliseconds(),
-		})
-		r.runPostChecksStage(ctx, opts, backend, &rep)
-		return r.finishRun(opts, &rep, true)
 	}
 
-	// Probe sudo upfront ONLY when a selected stage actually requires root.
-	packagesSelected := opts.stageEnabled("packages") && (backend == osbackend.BackendPacman || backend == osbackend.BackendApt) && !proxmox
-	if packagesSelected {
+	packagesWillRun := cfg.Packages && opts.stageEnabled("packages") && !proxmox && (backend == osbackend.BackendPacman || backend == osbackend.BackendApt)
+	if packagesWillRun {
 		if opts.nonInteractive {
-			if err := r.probeSudo(ctx); err != nil {
+			if err := r.probeSudo(ctx, tendBin, binErr); err != nil {
 				rep.Status = "blocked"
 				rep.Stages = append(rep.Stages, report.StageResult{
 					Stage:      "preflight",
 					Outcome:    report.OutcomeBlocked,
-					Summary:    "passwordless sudo probe failed (configure tend sudoers or run interactively): " + err.Error(),
-					DurationMS: r.env.Now().Sub(st0Start).Milliseconds(),
+					Summary:    err.Error(),
+					DurationMS: r.env.Now().Sub(preStart).Milliseconds(),
 				})
-				r.runPostChecksStage(ctx, opts, backend, &rep)
-				return r.finishRun(opts, &rep, true)
+				r.maybeRunPostChecks(ctx, opts, cfg, backend, dualWarn, &rep)
+				return r.finishRun(opts, rep, true)
 			}
 		} else {
-			if r.probeSudo(ctx) != nil {
-				r.logf("==> [preflight] refreshing sudo credentials")
+			if r.probeSudo(ctx, tendBin, binErr) != nil {
 				if err := r.runTTY("sudo", []string{"-v"}); err != nil {
 					rep.Status = "blocked"
 					rep.Stages = append(rep.Stages, report.StageResult{
 						Stage:      "preflight",
 						Outcome:    report.OutcomeBlocked,
-						Summary:    "sudo authentication failed",
-						DurationMS: r.env.Now().Sub(st0Start).Milliseconds(),
+						Summary:    "sudo authentication failed: " + err.Error(),
+						DurationMS: r.env.Now().Sub(preStart).Milliseconds(),
 					})
-					r.runPostChecksStage(ctx, opts, backend, &rep)
-					return r.finishRun(opts, &rep, true)
+					r.maybeRunPostChecks(ctx, opts, cfg, backend, dualWarn, &rep)
+					return r.finishRun(opts, rep, true)
 				}
 			}
 		}
 	}
 
+	preSummary := "backend=" + backend
+	if repo != nil {
+		preSummary += " dotfiles=" + repo.Branch
+	}
 	rep.Stages = append(rep.Stages, report.StageResult{
 		Stage:      "preflight",
 		Outcome:    report.OutcomeOK,
-		Summary:    fmt.Sprintf("backend=%s dot=%s", backend, repo.Branch),
-		DurationMS: r.env.Now().Sub(st0Start).Milliseconds(),
+		Summary:    preSummary,
+		DurationMS: r.env.Now().Sub(preStart).Milliseconds(),
 	})
 
-	skipThrough6 := false
+	// Stage 1: dot-pull (when dotfiles configured; hard-aborts stages 2..dot-push on failure).
+	aborted := false
+	dotPullFailed := false
 	interrupted := false
-	partialUpgradeBlocked := false
+	if cfg.Dotfiles != "" {
+		if r.stopRequested() && opts.stageEnabled("dot-pull") {
+			rep.Stages = append(rep.Stages, report.StageResult{Stage: "dot-pull", Outcome: report.OutcomeSkipped, Summary: "interrupted"})
+			aborted = true
+			interrupted = true
+		} else if opts.stageEnabled("dot-pull") {
+			st := r.runDotPullStage(ctx, opts, cfg, repo)
+			rep.Stages = append(rep.Stages, st)
+			if st.Outcome == report.OutcomeFailed || st.Outcome == report.OutcomeBlocked {
+				aborted = true
+				dotPullFailed = true
+			}
+		} else {
+			rep.Stages = append(rep.Stages, report.StageResult{Stage: "dot-pull", Outcome: report.OutcomeSkipped})
+		}
+	}
+
 	packagesRan := false
-	autoApproved := false
-
-	// Stage 1: dot-pull (briefly holds arcus lock; hard-aborts stages 2-7 on failure).
-	if r.stopRequested() {
-		interrupted = true
-		skipThrough6 = true
-		rep.Stages = append(rep.Stages, report.StageResult{Stage: "dot-pull", Outcome: report.OutcomeSkipped, Summary: "interrupted"})
-	} else if opts.stageEnabled("dot-pull") {
-		res := r.runDotPullStage(ctx, opts, repo)
-		rep.Stages = append(rep.Stages, res)
-		if res.Outcome == report.OutcomeFailed || res.Outcome == report.OutcomeBlocked {
-			if res.Outcome == report.OutcomeBlocked {
-				rep.Status = "blocked"
-			} else {
-				rep.Status = "failed"
+	packagesFailed := false
+	partialUpgradeBlocked := false
+	if !aborted && cfg.Packages {
+		if r.stopRequested() && opts.stageEnabled("packages") {
+			rep.Stages = append(rep.Stages, report.StageResult{Stage: "packages", Outcome: report.OutcomeSkipped, Summary: "interrupted"})
+			aborted = true
+			interrupted = true
+		} else if opts.stageEnabled("packages") {
+			st := r.runPackagesStage(ctx, opts, backend, proxmox, tendBin, binErr)
+			rep.Stages = append(rep.Stages, st)
+			switch st.Outcome {
+			case report.OutcomeOK, report.OutcomeUpToDate:
+				packagesRan = true
+			case report.OutcomeFailed, report.OutcomeBlocked:
+				packagesFailed = true
 			}
-			r.runPostChecksStage(ctx, opts, backend, &rep)
-			return r.finishRun(opts, &rep, true)
-		}
-	} else {
-		rep.Stages = append(rep.Stages, report.StageResult{Stage: "dot-pull", Outcome: report.OutcomeSkipped})
-	}
-
-	// Stage 2: packages (OS repo upgrades; fail/blocked skips 3-6, jumps to 7 + 8).
-	if r.stopRequested() {
-		interrupted = true
-		skipThrough6 = true
-		rep.Stages = append(rep.Stages, report.StageResult{Stage: "packages", Outcome: report.OutcomeSkipped, Summary: "interrupted"})
-	} else if opts.stageEnabled("packages") {
-		res := r.runPackagesStage(opts, backend, proxmox)
-		rep.Stages = append(rep.Stages, res)
-		switch res.Outcome {
-		case report.OutcomeFailed, report.OutcomeBlocked:
-			skipThrough6 = true
-		case report.OutcomeOK, report.OutcomeUpToDate:
-			packagesRan = true
-		}
-	} else {
-		rep.Stages = append(rep.Stages, report.StageResult{Stage: "packages", Outcome: report.OutcomeSkipped})
-		if backend == osbackend.BackendPacman {
-			if hasUp, err := osbackend.PacmanQuHasUpdates(ctx); err != nil || hasUp {
-				partialUpgradeBlocked = true
+		} else {
+			rep.Stages = append(rep.Stages, report.StageResult{Stage: "packages", Outcome: report.OutcomeSkipped, Summary: "skipped by flag"})
+			if backend == osbackend.BackendPacman && (cfg.Arcus || cfg.AUR != "") {
+				if hasUp, qerr := osbackend.PacmanQuHasUpdates(ctx); qerr != nil || hasUp {
+					partialUpgradeBlocked = true
+				}
 			}
 		}
+	} else if !aborted && !cfg.Packages && backend == osbackend.BackendPacman && (cfg.Arcus || cfg.AUR != "") {
+		if hasUp, qerr := osbackend.PacmanQuHasUpdates(ctx); qerr != nil || hasUp {
+			partialUpgradeBlocked = true
+		}
 	}
 
-	// Stage 3: rustup (before arcus own-builds and aurlock; warn & continue).
-	if skipThrough6 || r.stopRequested() {
-		if r.stopRequested() && opts.stageEnabled("rustup") {
+	// User [[step]] entries anchored after "packages" (before arcus/aur).
+	requiredStepFailed := false
+	pkgSteps := cfg.StepsAfter(config.AnchorPackages)
+	if !aborted && !packagesFailed {
+		stepInterrupted, reqFailed := r.runUserSteps(ctx, opts, pkgSteps, &rep)
+		if stepInterrupted {
+			aborted = true
 			interrupted = true
 		}
-		rep.Stages = append(rep.Stages, report.StageResult{Stage: "rustup", Outcome: report.OutcomeSkipped})
-	} else if opts.stageEnabled("rustup") {
-		rep.Stages = append(rep.Stages, r.runRustupStage(ctx, opts))
-	} else {
-		rep.Stages = append(rep.Stages, report.StageResult{Stage: "rustup", Outcome: report.OutcomeSkipped})
-	}
-
-	// Stage 4: tools (claude, codex, agy; interactive-only arcus self-update check).
-	if skipThrough6 || r.stopRequested() {
-		if r.stopRequested() && opts.stageEnabled("tools") {
-			interrupted = true
+		if reqFailed {
+			requiredStepFailed = true
 		}
-		rep.Stages = append(rep.Stages, report.StageResult{Stage: "tools", Outcome: report.OutcomeSkipped})
-	} else if opts.stageEnabled("tools") {
-		rep.Stages = append(rep.Stages, r.runToolsStage(ctx, opts))
-	} else {
-		rep.Stages = append(rep.Stages, report.StageResult{Stage: "tools", Outcome: report.OutcomeSkipped})
+	} else if !aborted && packagesFailed {
+		for _, s := range pkgSteps {
+			rep.Stages = append(rep.Stages, report.StageResult{Stage: s.Name, Outcome: report.OutcomeSkipped, Summary: "skipped after packages failure"})
+		}
 	}
 
-	// Stage 5: arcus (rebuilds updated aurlock own-builds before Stage 6).
-	skipStage6 := false
-	if skipThrough6 || r.stopRequested() {
+	// Built-in arcus stage (opt-in via arcus = true).
+	arcusFailed := false
+	if !aborted && !packagesFailed && !requiredStepFailed && cfg.Arcus {
 		if r.stopRequested() && opts.stageEnabled("arcus") {
+			rep.Stages = append(rep.Stages, report.StageResult{Stage: "arcus", Outcome: report.OutcomeSkipped, Summary: "interrupted"})
+			aborted = true
+			interrupted = true
+		} else if opts.stageEnabled("arcus") {
+			st := r.runArcusStage(ctx, opts, packagesRan, partialUpgradeBlocked)
+			rep.Stages = append(rep.Stages, st)
+			if st.Outcome == report.OutcomeFailed {
+				arcusFailed = true
+			}
+		} else {
+			rep.Stages = append(rep.Stages, report.StageResult{Stage: "arcus", Outcome: report.OutcomeSkipped})
+		}
+	} else if !aborted && (packagesFailed || requiredStepFailed) && cfg.Arcus {
+		rep.Stages = append(rep.Stages, report.StageResult{Stage: "arcus", Outcome: report.OutcomeSkipped, Summary: "skipped after earlier failure"})
+	}
+
+	// Built-in AUR stage (opt-in via aur = "aurlock" | "yay" | "paru"; Arch only).
+	didAutoApprove := false
+	aurFailed := false
+	if !aborted && !packagesFailed && !requiredStepFailed && !arcusFailed && cfg.AUR != "" {
+		if r.stopRequested() && opts.stageEnabled("aur") {
+			rep.Stages = append(rep.Stages, report.StageResult{Stage: "aur", Outcome: report.OutcomeSkipped, Summary: "interrupted"})
+			aborted = true
+			interrupted = true
+		} else if opts.stageEnabled("aur") {
+			st, autoAp := r.runAURStage(ctx, opts, cfg, backend, partialUpgradeBlocked, tendBin, binErr, &rep)
+			didAutoApprove = autoAp
+			rep.Stages = append(rep.Stages, st)
+			if st.Outcome == report.OutcomeFailed {
+				aurFailed = true
+			}
+		} else {
+			rep.Stages = append(rep.Stages, report.StageResult{Stage: "aur", Outcome: report.OutcomeSkipped})
+		}
+	} else if !aborted && (packagesFailed || requiredStepFailed || arcusFailed) && cfg.AUR != "" {
+		rep.Stages = append(rep.Stages, report.StageResult{Stage: "aur", Outcome: report.OutcomeSkipped, Summary: "skipped after earlier failure"})
+	}
+
+	// User [[step]] entries anchored after "aur".
+	aurSteps := cfg.StepsAfter(config.AnchorAUR)
+	if !aborted && !packagesFailed && !requiredStepFailed && !arcusFailed && !aurFailed {
+		stepInterrupted, _ := r.runUserSteps(ctx, opts, aurSteps, &rep)
+		if stepInterrupted {
+			aborted = true
 			interrupted = true
 		}
-		rep.Stages = append(rep.Stages, report.StageResult{Stage: "arcus", Outcome: report.OutcomeSkipped})
-		skipStage6 = true
-	} else if opts.stageEnabled("arcus") {
-		res := r.runArcusStage(ctx, opts, packagesRan, partialUpgradeBlocked)
-		rep.Stages = append(rep.Stages, res)
-		if res.Outcome == report.OutcomeFailed {
-			skipStage6 = true
+	} else if !aborted && (packagesFailed || requiredStepFailed || arcusFailed || aurFailed) {
+		for _, s := range aurSteps {
+			rep.Stages = append(rep.Stages, report.StageResult{Stage: s.Name, Outcome: report.OutcomeSkipped, Summary: "skipped after earlier failure"})
 		}
-	} else {
-		rep.Stages = append(rep.Stages, report.StageResult{Stage: "arcus", Outcome: report.OutcomeSkipped})
 	}
 
-	// Stage 6: aurlock (Arch only).
-	if skipStage6 || r.stopRequested() {
-		if r.stopRequested() && opts.stageEnabled("aurlock") {
-			interrupted = true
+	// Built-in dot-push stage (runs whenever dotfiles has a tracked approvals file
+	// and dot-pull did not fail, even after partial failures or post-AUR interrupts,
+	// so recorded approvals are never stranded).
+	if !dotPullFailed && repo != nil && repo.HasTrackedApprovals() {
+		if opts.stageEnabled("dot-push") {
+			st := r.runDotPushStage(ctx, cfg, repo, didAutoApprove, &rep)
+			rep.Stages = append(rep.Stages, st)
+		} else {
+			rep.Stages = append(rep.Stages, report.StageResult{Stage: "dot-push", Outcome: report.OutcomeSkipped})
 		}
-		rep.Stages = append(rep.Stages, report.StageResult{Stage: "aurlock", Outcome: report.OutcomeSkipped})
-	} else if opts.stageEnabled("aurlock") {
-		res, didAuto := r.runAurlockStage(ctx, opts, backend, partialUpgradeBlocked, &rep)
-		rep.Stages = append(rep.Stages, res)
-		if didAuto {
-			autoApproved = true
-		}
-	} else {
-		rep.Stages = append(rep.Stages, report.StageResult{Stage: "aurlock", Outcome: report.OutcomeSkipped})
 	}
 
-	// Stage 7: dot-push (ALWAYS runs after 5 & 6 to persist approvals from either).
-	if opts.stageEnabled("dot-push") {
-		rep.Stages = append(rep.Stages, r.runDotPushStage(ctx, opts, repo, autoApproved, &rep))
-	} else {
-		rep.Stages = append(rep.Stages, report.StageResult{Stage: "dot-push", Outcome: report.OutcomeSkipped})
+	// Built-in post-checks stage (always read-only; never flips run status to failed).
+	r.maybeRunPostChecks(ctx, opts, cfg, backend, dualWarn, &rep)
+
+	// Interactive-only watched-service restart prompts dead last.
+	if !r.stopRequested() && !opts.nonInteractive && opts.stageEnabled("services") && len(rep.Advisories.ServicesPending) > 0 {
+		st := r.runServicesPromptStage(cfg, &rep)
+		rep.Stages = append(rep.Stages, st)
 	}
 
-	// Stage 8: post-checks (ALWAYS runs, read-only advisories, never flips overall status to failed).
-	if opts.stageEnabled("post-checks") {
-		r.runPostChecksStage(ctx, opts, backend, &rep)
-	} else {
-		rep.Stages = append(rep.Stages, report.StageResult{Stage: "post-checks", Outcome: report.OutcomeSkipped})
-	}
-
-	// Stage 9: t3-prompt (interactive ONLY, dead last; skip if interrupted).
-	if !r.stopRequested() && !opts.nonInteractive && opts.stageEnabled("t3-prompt") && rep.Advisories.T3RestartPending {
-		rep.Stages = append(rep.Stages, r.runT3PromptStage(&rep))
-	}
-
-	// Compute overall status from stages 0-7 (Stage 8 post-checks are read-only advisories).
-	rep.Status = computeOverallStatus(rep.Stages)
+	rep.Status = computeOverallStatus(rep.Stages, cfg)
 	if (interrupted || r.stopRequested()) && rep.Status == "completed" {
 		rep.Status = "interrupted"
 	}
-	return r.finishRun(opts, &rep, true)
+	return r.finishRun(opts, rep, true)
 }
 
-func computeOverallStatus(stages []report.StageResult) string {
-	hasFailed := false
-	hasBlocked := false
-	for _, s := range stages {
-		if s.Stage == "post-checks" || s.Stage == "t3-prompt" {
+func (r *runner) maybeRunPostChecks(ctx context.Context, opts runOpts, cfg config.Config, backend, dualWarn string, rep *report.RunReport) {
+	if !opts.stageEnabled("post-checks") {
+		return
+	}
+	if !cfg.Checks && len(cfg.Services) == 0 && !cfg.Arcus && dualWarn == "" {
+		return
+	}
+	r.runPostChecksStage(ctx, cfg, backend, dualWarn, rep)
+}
+
+func (r *runner) runUserSteps(ctx context.Context, opts runOpts, steps []config.Step, rep *report.RunReport) (aborted bool, requiredFailed bool) {
+	for i, step := range steps {
+		if r.stopRequested() && opts.stageEnabled(step.Name) {
+			rep.Stages = append(rep.Stages, report.StageResult{
+				Stage:   step.Name,
+				Outcome: report.OutcomeSkipped,
+				Summary: "interrupted",
+			})
+			return true, false
+		}
+		if !opts.stageEnabled(step.Name) {
+			rep.Stages = append(rep.Stages, report.StageResult{
+				Stage:   step.Name,
+				Outcome: report.OutcomeSkipped,
+			})
 			continue
 		}
-		if s.Outcome == report.OutcomeFailed {
-			// Warn-and-continue stages (rustup, tools, dot-push) warn without failing the entire system upgrade
-			// unless a core stage failed; however report "failed" if packages/arcus/aurlock/dot-pull/preflight failed.
-			switch s.Stage {
-			case "preflight", "dot-pull", "packages", "arcus", "aurlock":
-				hasFailed = true
+		st := r.runSingleStep(ctx, opts, step)
+		rep.Stages = append(rep.Stages, st)
+		if st.Outcome == report.OutcomeFailed && step.Required {
+			for _, rem := range steps[i+1:] {
+				rep.Stages = append(rep.Stages, report.StageResult{
+					Stage:   rem.Name,
+					Outcome: report.OutcomeSkipped,
+					Summary: "skipped after earlier failure",
+				})
+			}
+			return false, true
+		}
+	}
+	return false, false
+}
+
+func (r *runner) runSingleStep(ctx context.Context, opts runOpts, step config.Step) report.StageResult {
+	start := r.env.Now()
+	if step.Interactive && opts.nonInteractive {
+		return report.StageResult{
+			Stage:      step.Name,
+			Outcome:    report.OutcomeSkipped,
+			Summary:    "interactive-only step",
+			DurationMS: r.env.Now().Sub(start).Milliseconds(),
+		}
+	}
+	if _, err := exec.LookPath(step.Run[0]); err != nil {
+		if step.Required {
+			return report.StageResult{
+				Stage:      step.Name,
+				Outcome:    report.OutcomeFailed,
+				Summary:    "required command not installed",
+				DurationMS: r.env.Now().Sub(start).Milliseconds(),
 			}
 		}
-		if s.Outcome == report.OutcomeBlocked {
-			switch s.Stage {
-			case "preflight", "dot-pull", "packages":
+		return report.StageResult{
+			Stage:      step.Name,
+			Outcome:    report.OutcomeSkipped,
+			Summary:    "not installed",
+			DurationMS: r.env.Now().Sub(start).Milliseconds(),
+		}
+	}
+	r.logf("==> [%s]", step.Name)
+	var err error
+	var stderr string
+	if opts.nonInteractive {
+		stepCtx, cancel := context.WithTimeout(ctx, step.Timeout)
+		_, stderr, err = r.runCaptured(stepCtx, r.stderr, step.Run[0], step.Run[1:])
+		cancel()
+	} else {
+		err = r.runTTY(step.Run[0], step.Run[1:])
+	}
+	if err != nil {
+		msg := report.SanitizeSummary(firstErrLine(stderr, err), 200)
+		return report.StageResult{
+			Stage:      step.Name,
+			Outcome:    report.OutcomeFailed,
+			Summary:    msg,
+			DurationMS: r.env.Now().Sub(start).Milliseconds(),
+		}
+	}
+	return report.StageResult{
+		Stage:      step.Name,
+		Outcome:    report.OutcomeOK,
+		Summary:    "completed",
+		DurationMS: r.env.Now().Sub(start).Milliseconds(),
+	}
+}
+
+func computeOverallStatus(stages []report.StageResult, cfg config.Config) string {
+	requiredSteps := map[string]bool{}
+	for _, s := range cfg.Steps {
+		if s.Required {
+			requiredSteps[s.Name] = true
+		}
+	}
+	hasBlocked := false
+	hasFailed := false
+	for _, s := range stages {
+		if s.Stage == "post-checks" || s.Stage == "services" {
+			continue
+		}
+		isCore := false
+		switch s.Stage {
+		case "preflight", "dot-pull", "packages", "arcus", "aur":
+			isCore = true
+		default:
+			isCore = requiredSteps[s.Stage]
+		}
+		switch s.Outcome {
+		case report.OutcomeFailed:
+			if isCore {
+				hasFailed = true
+			}
+		case report.OutcomeBlocked:
+			if s.Stage == "preflight" || s.Stage == "dot-pull" || s.Stage == "packages" {
 				hasBlocked = true
 			}
 		}
@@ -368,16 +532,19 @@ func computeOverallStatus(stages []report.StageResult) string {
 	return "completed"
 }
 
-func (r *runner) finishRun(opts runOpts, rep *report.RunReport, persist bool) int {
+func (r *runner) finishRun(opts runOpts, rep report.RunReport, persist bool) int {
 	now := r.env.Now().UTC()
-	rep.FinishedAt = &now
-	if persist {
-		_ = report.WriteRunState(r.tendStateDir(), *rep)
+	if rep.FinishedAt == nil {
+		rep.FinishedAt = &now
 	}
+	if persist {
+		_ = report.WriteRunState(r.tendStateDir(), rep)
+	}
+
 	if opts.jsonOut {
 		_ = r.writeJSON(rep)
 	} else {
-		r.printHumanSummary(*rep)
+		r.printHumanSummary(rep)
 	}
 	if rep.Status == "failed" || rep.Status == "blocked" || rep.Status == "interrupted" {
 		return exitFail
@@ -390,7 +557,7 @@ func (r *runner) emitRunError(jsonOut bool, err error) int {
 		_ = r.writeJSON(map[string]any{
 			"schema_version": report.SchemaVersion,
 			"tend_version":   r.env.Version,
-			"status":         "failed",
+			"status":         "blocked",
 			"error":          err.Error(),
 		})
 	} else {
@@ -399,71 +566,75 @@ func (r *runner) emitRunError(jsonOut bool, err error) int {
 	return exitFail
 }
 
-func (r *runner) probeSudo(ctx context.Context) error {
-	pCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	_, stderr, err := r.runCaptured(pCtx, nil, "sudo", []string{"-n", r.env.TendBin, "exec-system", "-proto", "1", "-op", "probe"})
+func (r *runner) probeSudo(ctx context.Context, tendBin string, binErr error) error {
+	if tendBin == "" {
+		return fmt.Errorf("passwordless sudo probe failed: %w", errNoAllowedBin(binErr))
+	}
+	stdout, stderr, err := r.runCaptured(ctx, nil, "sudo", []string{"-k", "-n", tendBin, "exec-system", "-proto", "1", "-op", "probe"})
 	if err != nil {
-		msg := strings.TrimSpace(stderr)
-		if msg == "" {
-			msg = err.Error()
-		}
-		return errors.New(msg)
+		msg := report.SanitizeSummary(firstErrLine(stderr, err), 200)
+		return fmt.Errorf("passwordless sudo probe failed for %s: %s", tendBin, msg)
+	}
+	if strings.TrimSpace(stdout) != "ok" {
+		return fmt.Errorf("unexpected sudo probe response from %s: %q", tendBin, strings.TrimSpace(stdout))
 	}
 	return nil
 }
 
-// probeAURSudo verifies non-interactively (ignoring any cached credentials via
-// sudo -k -n) whether this host's sudoers grants NOPASSWD for the optional AUR
-// ops (pacman-install-aur and pacman-deps) using the harmless read-only .probe
-// sentinel operand BEFORE running an AUR build.
-func (r *runner) probeAURSudo(ctx context.Context) error {
-	for _, op := range []string{"pacman-install-aur", "pacman-deps"} {
-		pCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		_, stderr, err := r.runCaptured(pCtx, nil, "sudo", []string{"-k", "-n", r.env.TendBin, "exec-system", "-proto", "1", "-op", op, "--", ".probe"})
-		cancel()
+func (r *runner) probeAURSudo(ctx context.Context, tendBin string, binErr error) error {
+	if tendBin == "" {
+		return fmt.Errorf("AUR sudo probe failed: %w", errNoAllowedBin(binErr))
+	}
+	for _, op := range []string{"pacman-deps", "pacman-install-aur"} {
+		stdout, stderr, err := r.runCaptured(ctx, nil, "sudo", []string{"-k", "-n", tendBin, "exec-system", "-proto", "1", "-op", op, "--", ".probe"})
 		if err != nil {
-			msg := strings.TrimSpace(stderr)
-			if msg == "" {
-				msg = err.Error()
-			}
-			return errors.New(msg)
+			msg := report.SanitizeSummary(firstErrLine(stderr, err), 200)
+			return fmt.Errorf("AUR sudoers probe failed for %s (%s): %s", tendBin, op, msg)
+		}
+		if strings.TrimSpace(stdout) != "ok" {
+			return fmt.Errorf("unexpected AUR probe response from %s (%s): %q", tendBin, op, strings.TrimSpace(stdout))
 		}
 	}
 	return nil
 }
 
-func (r *runner) runDotPullStage(ctx context.Context, opts runOpts, repo *dotgit.Repo) report.StageResult {
+func (r *runner) withOptionalArcusLock(arcusEnabled bool, fn func() error) error {
+	if !arcusEnabled {
+		return fn()
+	}
+	arcusLk, err := lock.AcquireBlocking(r.arcusLockPath())
+	if err != nil {
+		return fmt.Errorf("acquire arcus lock: %w", err)
+	}
+	defer func() {
+		_ = arcusLk.Close()
+		runtime.KeepAlive(arcusLk)
+	}()
+	return fn()
+}
+
+func (r *runner) runDotPullStage(ctx context.Context, opts runOpts, cfg config.Config, repo *dotgit.Repo) report.StageResult {
 	start := r.env.Now()
-	r.logf("==> [1/8 dot-pull]")
+	r.logf("==> [dot-pull]")
 	if opts.nonInteractive && opts.dotRev == "" {
 		return report.StageResult{
 			Stage:      "dot-pull",
 			Outcome:    report.OutcomeBlocked,
-			Summary:    "--dot-rev is required in non-interactive mode",
+			Summary:    "--dot-rev is required in non-interactive mode when dotfiles is enabled",
 			DurationMS: r.env.Now().Sub(start).Milliseconds(),
 		}
 	}
 
-	// Coordinate briefly with arcus's user state lock during dot mutations.
-	arcusLk, err := lock.AcquireBlocking(r.arcusLockPath())
-	if err != nil {
-		return report.StageResult{
-			Stage:      "dot-pull",
-			Outcome:    report.OutcomeBlocked,
-			Summary:    "acquire arcus lock: " + err.Error(),
-			DurationMS: r.env.Now().Sub(start).Milliseconds(),
-		}
-	}
 	var head string
-	if opts.nonInteractive {
-		head, err = repo.PullPinned(ctx, opts.dotRev)
-	} else {
-		head, err = repo.PullInteractive(ctx)
-	}
-	_ = arcusLk.Close()
-	runtime.KeepAlive(arcusLk)
-
+	err := r.withOptionalArcusLock(cfg.Arcus, func() error {
+		var perr error
+		if opts.nonInteractive {
+			head, perr = repo.PullPinned(ctx, opts.dotRev)
+		} else {
+			head, perr = repo.PullInteractive(ctx)
+		}
+		return perr
+	})
 	if err != nil {
 		outcome := report.OutcomeFailed
 		if errors.Is(err, dotgit.ErrDotBlocked) {
@@ -472,54 +643,67 @@ func (r *runner) runDotPullStage(ctx context.Context, opts runOpts, repo *dotgit
 		return report.StageResult{
 			Stage:      "dot-pull",
 			Outcome:    outcome,
-			Summary:    err.Error(),
+			Summary:    report.SanitizeSummary(err.Error(), 240),
 			DurationMS: r.env.Now().Sub(start).Milliseconds(),
 		}
-	}
-	shortHead := head
-	if len(shortHead) > 7 {
-		shortHead = shortHead[:7]
 	}
 	return report.StageResult{
 		Stage:      "dot-pull",
 		Outcome:    report.OutcomeOK,
-		Summary:    "HEAD at " + shortHead,
+		Summary:    "synced to " + shortSHA(head),
 		DurationMS: r.env.Now().Sub(start).Milliseconds(),
 	}
 }
 
-func (r *runner) runPackagesStage(opts runOpts, backend string, proxmox bool) report.StageResult {
+func (r *runner) runPackagesStage(ctx context.Context, opts runOpts, backend string, proxmox bool, tendBin string, binErr error) report.StageResult {
 	start := r.env.Now()
-	r.logf("==> [2/8 packages] (%s)", backend)
 	if proxmox {
 		return report.StageResult{
 			Stage:      "packages",
 			Outcome:    report.OutcomeBlocked,
-			Summary:    "Proxmox VE detected; run pveupgrade / apt full-upgrade manually",
+			Summary:    "refusing automated package upgrade on Proxmox VE host (use pveupgrade / apt full-upgrade manually)",
 			DurationMS: r.env.Now().Sub(start).Milliseconds(),
 		}
 	}
+	r.logf("==> [packages] (%s)", backend)
+
 	switch backend {
 	case osbackend.BackendPacman:
-		if opts.nonInteractive {
-			// Never attach a cancellable context to pacman.
-			_, stderr, err := r.runCapturedUncancellable(r.stderr, "sudo", []string{"-n", r.env.TendBin, "exec-system", "-proto", "1", "-op", "pacman-upgrade"})
-			if err != nil {
-				return report.StageResult{
-					Stage:      "packages",
-					Outcome:    report.OutcomeFailed,
-					Summary:    firstErrLine(stderr, err),
-					DurationMS: r.env.Now().Sub(start).Milliseconds(),
-				}
-			}
-		} else {
+		if !opts.nonInteractive {
 			if err := r.runTTY("sudo", []string{"pacman", "-Syu"}); err != nil {
 				return report.StageResult{
 					Stage:      "packages",
 					Outcome:    report.OutcomeFailed,
-					Summary:    "pacman -Syu failed or declined: " + err.Error(),
+					Summary:    "pacman -Syu failed: " + err.Error(),
 					DurationMS: r.env.Now().Sub(start).Milliseconds(),
 				}
+			}
+			return report.StageResult{
+				Stage:      "packages",
+				Outcome:    report.OutcomeOK,
+				Summary:    "pacman -Syu complete",
+				DurationMS: r.env.Now().Sub(start).Milliseconds(),
+			}
+		}
+		if tendBin == "" {
+			return report.StageResult{
+				Stage:      "packages",
+				Outcome:    report.OutcomeBlocked,
+				Summary:    errNoAllowedBin(binErr).Error(),
+				DurationMS: r.env.Now().Sub(start).Milliseconds(),
+			}
+		}
+		_, stderr, err := r.runCapturedUncancellable(r.stderr, "sudo", []string{"-n", tendBin, "exec-system", "-proto", "1", "-op", "pacman-upgrade"})
+		if err != nil {
+			outcome := report.OutcomeFailed
+			if isSudoError(stderr) {
+				outcome = report.OutcomeBlocked
+			}
+			return report.StageResult{
+				Stage:      "packages",
+				Outcome:    outcome,
+				Summary:    report.SanitizeSummary(firstErrLine(stderr, err), 240),
+				DurationMS: r.env.Now().Sub(start).Milliseconds(),
 			}
 		}
 		return report.StageResult{
@@ -530,19 +714,8 @@ func (r *runner) runPackagesStage(opts runOpts, backend string, proxmox bool) re
 		}
 
 	case osbackend.BackendApt:
-		if opts.nonInteractive {
-			// Never attach a cancellable context to apt/dpkg.
-			_, stderr, err := r.runCapturedUncancellable(r.stderr, "sudo", []string{"-n", r.env.TendBin, "exec-system", "-proto", "1", "-op", "apt-upgrade"})
-			if err != nil {
-				return report.StageResult{
-					Stage:      "packages",
-					Outcome:    report.OutcomeFailed,
-					Summary:    firstErrLine(stderr, err),
-					DurationMS: r.env.Now().Sub(start).Milliseconds(),
-				}
-			}
-		} else {
-			if err := r.runTTY("sudo", []string{"env", "UCF_FORCE_CONFFOLD=1", "NEEDRESTART_MODE=l", "apt-get", "update", "--error-on=any"}); err != nil {
+		if !opts.nonInteractive {
+			if err := r.runTTY("sudo", []string{"apt-get", "update", "--error-on=any"}); err != nil {
 				return report.StageResult{
 					Stage:      "packages",
 					Outcome:    report.OutcomeFailed,
@@ -550,7 +723,7 @@ func (r *runner) runPackagesStage(opts runOpts, backend string, proxmox bool) re
 					DurationMS: r.env.Now().Sub(start).Milliseconds(),
 				}
 			}
-			if err := r.runTTY("sudo", []string{"env", "UCF_FORCE_CONFFOLD=1", "NEEDRESTART_MODE=l", "apt-get", "upgrade", "--with-new-pkgs"}); err != nil {
+			if err := r.runTTY("sudo", []string{"apt-get", "upgrade", "--with-new-pkgs"}); err != nil {
 				return report.StageResult{
 					Stage:      "packages",
 					Outcome:    report.OutcomeFailed,
@@ -558,11 +731,38 @@ func (r *runner) runPackagesStage(opts runOpts, backend string, proxmox bool) re
 					DurationMS: r.env.Now().Sub(start).Milliseconds(),
 				}
 			}
+			return report.StageResult{
+				Stage:      "packages",
+				Outcome:    report.OutcomeOK,
+				Summary:    "apt-get upgrade complete",
+				DurationMS: r.env.Now().Sub(start).Milliseconds(),
+			}
+		}
+		if tendBin == "" {
+			return report.StageResult{
+				Stage:      "packages",
+				Outcome:    report.OutcomeBlocked,
+				Summary:    errNoAllowedBin(binErr).Error(),
+				DurationMS: r.env.Now().Sub(start).Milliseconds(),
+			}
+		}
+		_, stderr, err := r.runCapturedUncancellable(r.stderr, "sudo", []string{"-n", tendBin, "exec-system", "-proto", "1", "-op", "apt-upgrade"})
+		if err != nil {
+			outcome := report.OutcomeFailed
+			if isSudoError(stderr) {
+				outcome = report.OutcomeBlocked
+			}
+			return report.StageResult{
+				Stage:      "packages",
+				Outcome:    outcome,
+				Summary:    report.SanitizeSummary(firstErrLine(stderr, err), 240),
+				DurationMS: r.env.Now().Sub(start).Milliseconds(),
+			}
 		}
 		return report.StageResult{
 			Stage:      "packages",
 			Outcome:    report.OutcomeOK,
-			Summary:    "apt upgrade complete",
+			Summary:    "apt-get upgrade complete",
 			DurationMS: r.env.Now().Sub(start).Milliseconds(),
 		}
 
@@ -573,97 +773,6 @@ func (r *runner) runPackagesStage(opts runOpts, backend string, proxmox bool) re
 			Summary:    "no supported package manager detected",
 			DurationMS: r.env.Now().Sub(start).Milliseconds(),
 		}
-	}
-}
-
-func (r *runner) runRustupStage(ctx context.Context, opts runOpts) report.StageResult {
-	start := r.env.Now()
-	if _, err := exec.LookPath("rustup"); err != nil {
-		return report.StageResult{Stage: "rustup", Outcome: report.OutcomeSkipped, Summary: "rustup not installed"}
-	}
-	r.logf("==> [3/8 rustup]")
-	var err error
-	var stderr string
-	if opts.nonInteractive {
-		_, stderr, err = r.runCaptured(ctx, r.stderr, "rustup", []string{"update", "stable"})
-	} else {
-		err = r.runTTY("rustup", []string{"update", "stable"})
-	}
-	if err != nil {
-		return report.StageResult{
-			Stage:      "rustup",
-			Outcome:    report.OutcomeFailed,
-			Summary:    "rustup update warning: " + firstErrLine(stderr, err),
-			DurationMS: r.env.Now().Sub(start).Milliseconds(),
-		}
-	}
-	return report.StageResult{
-		Stage:      "rustup",
-		Outcome:    report.OutcomeOK,
-		Summary:    "stable toolchain updated",
-		DurationMS: r.env.Now().Sub(start).Milliseconds(),
-	}
-}
-
-func (r *runner) runToolsStage(ctx context.Context, opts runOpts) report.StageResult {
-	start := r.env.Now()
-	r.logf("==> [4/8 tools]")
-	var updated, warned []string
-	for _, tool := range []string{"claude", "codex", "agy"} {
-		if _, err := exec.LookPath(tool); err != nil {
-			continue
-		}
-		var err error
-		if opts.nonInteractive {
-			_, _, err = r.runCaptured(ctx, r.stderr, tool, []string{"update"})
-		} else {
-			err = r.runTTY(tool, []string{"update"})
-		}
-		if err != nil {
-			warned = append(warned, tool)
-		} else {
-			updated = append(updated, tool)
-		}
-	}
-
-	// Interactive-only: check if arcus itself has a newer release before Stage 5.
-	if !opts.nonInteractive {
-		if _, err := exec.LookPath("arcus"); err == nil {
-			cCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			out, _, _ := r.runCaptured(cCtx, nil, "arcus", []string{"update", "-n"})
-			cancel()
-			if strings.Contains(out, "Update ") {
-				r.logf("==> [4/8 tools] newer arcus release available; running arcus update")
-				if err := r.runTTY("arcus", []string{"update"}); err != nil {
-					warned = append(warned, "arcus")
-				} else {
-					updated = append(updated, "arcus")
-				}
-			}
-		}
-	}
-
-	if len(updated) == 0 && len(warned) == 0 {
-		return report.StageResult{
-			Stage:      "tools",
-			Outcome:    report.OutcomeSkipped,
-			Summary:    "no managed CLI tools installed",
-			DurationMS: r.env.Now().Sub(start).Milliseconds(),
-		}
-	}
-	if len(warned) > 0 {
-		return report.StageResult{
-			Stage:      "tools",
-			Outcome:    report.OutcomeFailed,
-			Summary:    fmt.Sprintf("updated=%v warnings=%v", updated, warned),
-			DurationMS: r.env.Now().Sub(start).Milliseconds(),
-		}
-	}
-	return report.StageResult{
-		Stage:      "tools",
-		Outcome:    report.OutcomeOK,
-		Summary:    "updated " + strings.Join(updated, ", "),
-		DurationMS: r.env.Now().Sub(start).Milliseconds(),
 	}
 }
 
@@ -682,12 +791,10 @@ func (r *runner) runArcusStage(ctx context.Context, opts runOpts, packagesRan, p
 	if _, err := exec.LookPath("arcus"); err != nil {
 		return report.StageResult{Stage: "arcus", Outcome: report.OutcomeSkipped, Summary: "arcus not installed"}
 	}
-	r.logf("==> [5/8 arcus]")
+	r.logf("==> [arcus]")
 
 	if !opts.nonInteractive {
 		if partialUpgradeBlocked {
-			// Under --skip packages on Arch with pending pacman -Qu updates, avoid running
-			// interactive `arcus apply` (which can install repo packages -> partial upgrade).
 			_ = r.runTTY("arcus", []string{"plan"})
 			return report.StageResult{
 				Stage:      "arcus",
@@ -696,6 +803,15 @@ func (r *runner) runArcusStage(ctx context.Context, opts runOpts, packagesRan, p
 				DurationMS: r.env.Now().Sub(start).Milliseconds(),
 			}
 		}
+		// Interactive-only: check whether arcus itself has a newer release before apply.
+		cCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		out, _, _ := r.runCaptured(cCtx, nil, "arcus", []string{"update", "-n"})
+		cancel()
+		if strings.Contains(out, "Update ") {
+			r.logf("==> [arcus] newer arcus release available; running arcus update")
+			_ = r.runTTY("arcus", []string{"update"})
+		}
+
 		if err := r.runTTY("arcus", []string{"apply"}); err != nil {
 			return report.StageResult{
 				Stage:      "arcus",
@@ -712,13 +828,12 @@ func (r *runner) runArcusStage(ctx context.Context, opts runOpts, packagesRan, p
 		}
 	}
 
-	// Non-interactive: always inspect plan first via `arcus apply -n -json`.
 	stdout, stderr, err := r.runCaptured(ctx, nil, "arcus", []string{"apply", "-n", "-json"})
 	if err != nil {
 		return report.StageResult{
 			Stage:      "arcus",
 			Outcome:    report.OutcomeFailed,
-			Summary:    "arcus preview failed: " + firstErrLine(stderr, err),
+			Summary:    report.SanitizeSummary("arcus preview failed: "+firstErrLine(stderr, err), 240),
 			DurationMS: r.env.Now().Sub(start).Milliseconds(),
 		}
 	}
@@ -739,7 +854,6 @@ func (r *runner) runArcusStage(ctx context.Context, opts runOpts, packagesRan, p
 			DurationMS: r.env.Now().Sub(start).Milliseconds(),
 		}
 	}
-	// Check-only if no --plan-hash was provided OR if packages stage was skipped.
 	if opts.planHash == "" || !packagesRan {
 		msg := fmt.Sprintf("%d pending arcus step(s)", len(prev.Steps))
 		if len(prev.InteractiveReasons) > 0 {
@@ -748,7 +862,7 @@ func (r *runner) runArcusStage(ctx context.Context, opts runOpts, packagesRan, p
 		return report.StageResult{
 			Stage:      "arcus",
 			Outcome:    report.OutcomeNeedsReview,
-			Summary:    msg,
+			Summary:    report.SanitizeSummary(msg, 240),
 			DurationMS: r.env.Now().Sub(start).Milliseconds(),
 		}
 	}
@@ -756,7 +870,7 @@ func (r *runner) runArcusStage(ctx context.Context, opts runOpts, packagesRan, p
 		return report.StageResult{
 			Stage:      "arcus",
 			Outcome:    report.OutcomeNeedsReview,
-			Summary:    "requires interactive arcus apply: " + strings.Join(prev.InteractiveReasons, "; "),
+			Summary:    report.SanitizeSummary("requires interactive arcus apply: "+strings.Join(prev.InteractiveReasons, "; "), 240),
 			DurationMS: r.env.Now().Sub(start).Milliseconds(),
 		}
 	}
@@ -764,12 +878,11 @@ func (r *runner) runArcusStage(ctx context.Context, opts runOpts, packagesRan, p
 		return report.StageResult{
 			Stage:      "arcus",
 			Outcome:    report.OutcomeNeedsReview,
-			Summary:    "arcus plan changed since preview (re-preview in Backplane to apply)",
+			Summary:    "arcus plan changed since preview (re-preview before applying)",
 			DurationMS: r.env.Now().Sub(start).Milliseconds(),
 		}
 	}
 
-	// Execute pinned non-interactive arcus apply (no cancellable context so active package/file transactions finish cleanly).
 	_, applyErrOut, applyErr := r.runCapturedUncancellable(r.stderr, "arcus", []string{"apply", "-non-interactive", "-plan-hash", opts.planHash})
 	if applyErr != nil {
 		low := strings.ToLower(applyErrOut + " " + applyErr.Error())
@@ -784,7 +897,7 @@ func (r *runner) runArcusStage(ctx context.Context, opts runOpts, packagesRan, p
 		return report.StageResult{
 			Stage:      "arcus",
 			Outcome:    report.OutcomeFailed,
-			Summary:    firstErrLine(applyErrOut, applyErr),
+			Summary:    report.SanitizeSummary(firstErrLine(applyErrOut, applyErr), 240),
 			DurationMS: r.env.Now().Sub(start).Milliseconds(),
 		}
 	}
@@ -830,44 +943,80 @@ type aurlockUpgradeOut struct {
 	} `json:"failed"`
 }
 
-func (r *runner) runAurlockStage(ctx context.Context, opts runOpts, backend string, partialUpgradeBlocked bool, rep *report.RunReport) (report.StageResult, bool) {
+func (r *runner) runAURStage(ctx context.Context, opts runOpts, cfg config.Config, backend string, partialUpgradeBlocked bool, tendBin string, binErr error, rep *report.RunReport) (report.StageResult, bool) {
 	start := r.env.Now()
 	if backend != osbackend.BackendPacman {
-		return report.StageResult{Stage: "aurlock", Outcome: report.OutcomeSkipped, Summary: "non-Arch host"}, false
-	}
-	if _, err := exec.LookPath("aurlock"); err != nil {
-		return report.StageResult{Stage: "aurlock", Outcome: report.OutcomeSkipped, Summary: "aurlock not installed"}, false
+		return report.StageResult{Stage: "aur", Outcome: report.OutcomeSkipped, Summary: "non-Arch host"}, false
 	}
 	if partialUpgradeBlocked {
 		return report.StageResult{
-			Stage:      "aurlock",
+			Stage:      "aur",
 			Outcome:    report.OutcomeBlocked,
 			Summary:    "pending official repo updates (pacman -Qu); skipping AUR upgrade to prevent partial upgrade",
 			DurationMS: r.env.Now().Sub(start).Milliseconds(),
 		}, false
 	}
 
-	r.logf("==> [6/8 aurlock]")
+	switch cfg.AUR {
+	case "yay", "paru":
+		if _, err := exec.LookPath(cfg.AUR); err != nil {
+			return report.StageResult{Stage: "aur", Outcome: report.OutcomeSkipped, Summary: cfg.AUR + " not installed"}, false
+		}
+		if opts.nonInteractive {
+			return report.StageResult{
+				Stage:      "aur",
+				Outcome:    report.OutcomeSkipped,
+				Summary:    fmt.Sprintf("interactive AUR helper %s skipped in non-interactive mode", cfg.AUR),
+				DurationMS: r.env.Now().Sub(start).Milliseconds(),
+			}, false
+		}
+		r.logf("==> [aur] (%s)", cfg.AUR)
+		if err := r.runTTY(cfg.AUR, []string{"-Sua"}); err != nil {
+			return report.StageResult{
+				Stage:      "aur",
+				Outcome:    report.OutcomeFailed,
+				Summary:    cfg.AUR + " -Sua failed: " + err.Error(),
+				DurationMS: r.env.Now().Sub(start).Milliseconds(),
+			}, false
+		}
+		return report.StageResult{
+			Stage:      "aur",
+			Outcome:    report.OutcomeOK,
+			Summary:    cfg.AUR + " -Sua complete",
+			DurationMS: r.env.Now().Sub(start).Milliseconds(),
+		}, false
+
+	case "aurlock":
+		return r.runAurlockStage(ctx, opts, tendBin, binErr, rep, start)
+
+	default:
+		return report.StageResult{Stage: "aur", Outcome: report.OutcomeSkipped, Summary: "AUR disabled"}, false
+	}
+}
+
+func (r *runner) runAurlockStage(ctx context.Context, opts runOpts, tendBin string, binErr error, rep *report.RunReport, start time.Time) (report.StageResult, bool) {
+	if _, err := exec.LookPath("aurlock"); err != nil {
+		return report.StageResult{Stage: "aur", Outcome: report.OutcomeSkipped, Summary: "aurlock not installed"}, false
+	}
+	r.logf("==> [aur] (aurlock)")
 	if !opts.nonInteractive {
 		if err := r.runTTY("aurlock", []string{"upgrade"}); err != nil {
 			return report.StageResult{
-				Stage:      "aurlock",
+				Stage:      "aur",
 				Outcome:    report.OutcomeFailed,
 				Summary:    "aurlock upgrade failed: " + err.Error(),
 				DurationMS: r.env.Now().Sub(start).Milliseconds(),
 			}, false
 		}
 		return report.StageResult{
-			Stage:      "aurlock",
+			Stage:      "aur",
 			Outcome:    report.OutcomeOK,
 			Summary:    "aurlock upgrade complete",
 			DurationMS: r.env.Now().Sub(start).Milliseconds(),
 		}, false
 	}
 
-	// If the host only opted into repo-upgrade sudoers (no AUR sudoers), do not
-	// waste a build and fail; report pending AUR updates cleanly as blocked.
-	if err := r.probeAURSudo(ctx); err != nil {
+	if err := r.probeAURSudo(ctx, tendBin, binErr); err != nil {
 		if stdout, _, oerr := r.runCaptured(ctx, nil, "aurlock", []string{"outdated", "--json"}); oerr == nil {
 			var out aurlockOutdatedOut
 			if json.Unmarshal([]byte(stdout), &out) == nil {
@@ -879,18 +1028,17 @@ func (r *runner) runAurlockStage(ctx context.Context, opts runOpts, backend stri
 			}
 		}
 		return report.StageResult{
-			Stage:      "aurlock",
+			Stage:      "aur",
 			Outcome:    report.OutcomeBlocked,
-			Summary:    "AUR sudoers not enabled on this host (repo-only opt-in); install AUR updates over SSH",
+			Summary:    report.SanitizeSummary("AUR sudoers not enabled on this host ("+err.Error()+"); install AUR updates over SSH", 240),
 			DurationMS: r.env.Now().Sub(start).Milliseconds(),
 		}, false
 	}
 
-	cmdArgs := []string{"upgrade", "--json", "--non-interactive", "--tend-helper"}
+	cmdArgs := []string{"upgrade", "--json", "--non-interactive", "--tend-bin", tendBin}
 	if opts.approveClean {
 		cmdArgs = append(cmdArgs, "--approve-clean")
 	}
-	// Never attach a cancellable context to aurlock upgrade (invokes pacman -U).
 	stdout, stderr, runErr := r.runCapturedUncancellable(r.stderr, "aurlock", cmdArgs)
 	var uRep aurlockUpgradeOut
 	decErr := json.Unmarshal([]byte(stdout), &uRep)
@@ -898,22 +1046,22 @@ func (r *runner) runAurlockStage(ctx context.Context, opts runOpts, backend stri
 		low := strings.ToLower(stderr)
 		if strings.Contains(low, "flag provided but not defined") || strings.Contains(low, "unknown command") || strings.Contains(low, "takes no arguments") {
 			return report.StageResult{
-				Stage:      "aurlock",
+				Stage:      "aur",
 				Outcome:    report.OutcomeBlocked,
-				Summary:    "aurlock is too old for --json/--tend-helper; run interactive arcus apply first to rebuild aurlock",
+				Summary:    "aurlock is too old for --json/--tend-bin; upgrade aurlock interactively first",
 				DurationMS: r.env.Now().Sub(start).Milliseconds(),
 			}, false
 		}
 		if runErr != nil {
 			return report.StageResult{
-				Stage:      "aurlock",
+				Stage:      "aur",
 				Outcome:    report.OutcomeFailed,
-				Summary:    firstErrLine(stderr, runErr),
+				Summary:    report.SanitizeSummary(firstErrLine(stderr, runErr), 240),
 				DurationMS: r.env.Now().Sub(start).Milliseconds(),
 			}, false
 		}
 		return report.StageResult{
-			Stage:      "aurlock",
+			Stage:      "aur",
 			Outcome:    report.OutcomeFailed,
 			Summary:    "parse aurlock upgrade json: " + decErr.Error(),
 			DurationMS: r.env.Now().Sub(start).Milliseconds(),
@@ -950,15 +1098,15 @@ func (r *runner) runAurlockStage(ctx context.Context, opts runOpts, backend stri
 			outcome = report.OutcomeBlocked
 		}
 		return report.StageResult{
-			Stage:      "aurlock",
+			Stage:      "aur",
 			Outcome:    outcome,
-			Summary:    fmt.Sprintf("upgraded=%d auto_approved=%d pending=%d failed=%d (%s)", len(uRep.Upgraded), len(uRep.AutoApproved), len(uRep.NeedsApproval), len(uRep.Failed), strings.Join(msgs, "; ")),
+			Summary:    report.SanitizeSummary(fmt.Sprintf("upgraded=%d auto_approved=%d pending=%d failed=%d (%s)", len(uRep.Upgraded), len(uRep.AutoApproved), len(uRep.NeedsApproval), len(uRep.Failed), strings.Join(msgs, "; ")), 280),
 			DurationMS: r.env.Now().Sub(start).Milliseconds(),
 		}, didAuto
 	}
 	if len(uRep.NeedsApproval) > 0 {
 		return report.StageResult{
-			Stage:      "aurlock",
+			Stage:      "aur",
 			Outcome:    report.OutcomeNeedsApproval,
 			Summary:    fmt.Sprintf("upgraded=%d auto_approved=%d pending_approval=%d", len(uRep.Upgraded), len(uRep.AutoApproved), len(uRep.NeedsApproval)),
 			DurationMS: r.env.Now().Sub(start).Milliseconds(),
@@ -966,26 +1114,30 @@ func (r *runner) runAurlockStage(ctx context.Context, opts runOpts, backend stri
 	}
 	if len(uRep.Upgraded) > 0 || len(uRep.AutoApproved) > 0 {
 		return report.StageResult{
-			Stage:      "aurlock",
+			Stage:      "aur",
 			Outcome:    report.OutcomeOK,
 			Summary:    fmt.Sprintf("upgraded=%d auto_approved=%d", len(uRep.Upgraded), len(uRep.AutoApproved)),
 			DurationMS: r.env.Now().Sub(start).Milliseconds(),
 		}, didAuto
 	}
 	return report.StageResult{
-		Stage:      "aurlock",
+		Stage:      "aur",
 		Outcome:    report.OutcomeUpToDate,
 		Summary:    fmt.Sprintf("%d AUR package(s) up to date", len(uRep.UpToDate)),
 		DurationMS: r.env.Now().Sub(start).Milliseconds(),
 	}, didAuto
 }
 
-func (r *runner) runDotPushStage(ctx context.Context, opts runOpts, repo *dotgit.Repo, autoApproved bool, rep *report.RunReport) report.StageResult {
+func (r *runner) runDotPushStage(ctx context.Context, cfg config.Config, repo *dotgit.Repo, autoApproved bool, rep *report.RunReport) report.StageResult {
 	start := r.env.Now()
-	r.logf("==> [7/8 dot-push]")
-	arcusLk, err := lock.AcquireBlocking(r.arcusLockPath())
+	r.logf("==> [dot-push]")
+	var res dotgit.PushResult
+	err := r.withOptionalArcusLock(cfg.Arcus, func() error {
+		res = repo.PushApprovals(ctx, autoApproved)
+		return nil
+	})
 	if err != nil {
-		rep.Approvals = report.ApprovalSync{Status: "push_failed", Message: "acquire arcus lock: " + err.Error()}
+		rep.Approvals = report.ApprovalSync{Status: "push_failed", Message: err.Error()}
 		return report.StageResult{
 			Stage:      "dot-push",
 			Outcome:    report.OutcomeFailed,
@@ -993,9 +1145,6 @@ func (r *runner) runDotPushStage(ctx context.Context, opts runOpts, repo *dotgit
 			DurationMS: r.env.Now().Sub(start).Milliseconds(),
 		}
 	}
-	res := repo.PushApprovals(ctx, autoApproved)
-	_ = arcusLk.Close()
-	runtime.KeepAlive(arcusLk)
 
 	rep.Approvals = report.ApprovalSync{Status: res.Status, Message: res.Message}
 	switch res.Status {
@@ -1030,13 +1179,23 @@ func (r *runner) runDotPushStage(ctx context.Context, opts runOpts, repo *dotgit
 	}
 }
 
-func (r *runner) runPostChecksStage(ctx context.Context, opts runOpts, backend string, rep *report.RunReport) {
+func (r *runner) runPostChecksStage(ctx context.Context, cfg config.Config, backend, dualWarn string, rep *report.RunReport) {
 	start := r.env.Now()
-	r.logf("==> [8/8 post-checks]")
-	adv := osbackend.CheckAdvisories(ctx, backend, r.homeDir(), r.xdgConfig(), true)
+	r.logf("==> [post-checks]")
+	adv := osbackend.CheckAdvisories(ctx, backend, osbackend.AdvisoryOpts{
+		IncludeOSChecks: cfg.Checks,
+		IncludeArcus:    cfg.Arcus,
+		ArcusEnabled:    cfg.Arcus,
+		AURHelper:       cfg.AUR,
+		Services:        cfg.Services,
+		DualBinaryWarn:  dualWarn,
+	})
 	rep.Advisories = adv
 
 	var notes []string
+	if adv.DualBinaryWarning != "" {
+		notes = append(notes, adv.DualBinaryWarning)
+	}
 	if adv.DoctorIssues > 0 {
 		notes = append(notes, fmt.Sprintf("arcus doctor: %d issue(s)", adv.DoctorIssues))
 	}
@@ -1052,18 +1211,24 @@ func (r *runner) runPostChecksStage(ctx context.Context, opts runOpts, backend s
 	if adv.RebootRequired {
 		notes = append(notes, "reboot required")
 	}
-	if adv.T3RestartPending {
-		notes = append(notes, fmt.Sprintf("t3 restart pending (%s -> %s)", adv.T3HaveVersion, adv.T3WantVersion))
+	for _, svc := range adv.ServicesPending {
+		if svc.HaveVersion != "" || svc.WantVersion != "" {
+			notes = append(notes, fmt.Sprintf("%s restart pending (%s -> %s)", svc.Name, svc.HaveVersion, svc.WantVersion))
+		} else if svc.Reason != "" {
+			notes = append(notes, fmt.Sprintf("%s: %s", svc.Name, svc.Reason))
+		} else {
+			notes = append(notes, svc.Name+" restart pending")
+		}
 	}
 	outcome := report.OutcomeOK
 	summary := "clean"
 	if len(notes) > 0 {
-		if adv.T3RestartPending || adv.RebootRequired {
+		if len(adv.ServicesPending) > 0 || adv.RebootRequired {
 			outcome = report.OutcomeNeedsRestart
 		} else {
 			outcome = report.OutcomeNeedsReview
 		}
-		summary = strings.Join(notes, "; ")
+		summary = report.SanitizeSummary(strings.Join(notes, "; "), 280)
 	}
 	rep.Stages = append(rep.Stages, report.StageResult{
 		Stage:      "post-checks",
@@ -1073,50 +1238,80 @@ func (r *runner) runPostChecksStage(ctx context.Context, opts runOpts, backend s
 	})
 }
 
-func (r *runner) insideT3() bool {
-	if r.env.InsideT3Cgroup != nil {
-		return r.env.InsideT3Cgroup()
+func (r *runner) insideUnit(unit string) bool {
+	if r.env.InsideUnitCgroup != nil {
+		return r.env.InsideUnitCgroup(unit)
 	}
-	return osbackend.InsideT3ServiceCgroup()
+	return osbackend.InsideUnitCgroup(unit)
 }
 
-func (r *runner) runT3PromptStage(rep *report.RunReport) report.StageResult {
+func (r *runner) runServicesPromptStage(cfg config.Config, rep *report.RunReport) report.StageResult {
 	start := r.env.Now()
-	if r.insideT3() {
-		fmt.Fprintf(r.stdout, "\nt3 update available (%s -> %s), but running inside t3code.service.\nRun 'tend restart-t3' from outside t3code.service to apply it.\n",
-			rep.Advisories.T3HaveVersion, rep.Advisories.T3WantVersion)
-		return report.StageResult{
-			Stage:      "t3-prompt",
-			Outcome:    report.OutcomeNeedsRestart,
-			Summary:    "deferred: running inside t3code.service",
-			DurationMS: r.env.Now().Sub(start).Milliseconds(),
+	reader := bufio.NewReader(r.env.Stdin)
+	var restarted, deferred, skipped, failed []string
+	var stillPending []report.ServicePending
+
+	for _, pend := range rep.Advisories.ServicesPending {
+		svc, ok := cfg.ServiceByName(pend.Name)
+		if !ok {
+			stillPending = append(stillPending, pend)
+			continue
 		}
-	}
-	fmt.Fprintf(r.stdout, "\nt3 service is running %s; binary is %s. Restart t3code.service now? [y/N] ",
-		rep.Advisories.T3HaveVersion, rep.Advisories.T3WantVersion)
-	line, _ := bufio.NewReader(r.env.Stdin).ReadString('\n')
-	ans := strings.ToLower(strings.TrimSpace(line))
-	if ans != "y" && ans != "yes" {
-		return report.StageResult{
-			Stage:      "t3-prompt",
-			Outcome:    report.OutcomeSkipped,
-			Summary:    "user declined restart",
-			DurationMS: r.env.Now().Sub(start).Milliseconds(),
+		desc := pend.Reason
+		if pend.HaveVersion != "" || pend.WantVersion != "" {
+			desc = fmt.Sprintf("%s -> %s", pend.HaveVersion, pend.WantVersion)
 		}
-	}
-	if err := r.runTTY("t3", []string{"service", "install"}); err != nil {
-		return report.StageResult{
-			Stage:      "t3-prompt",
-			Outcome:    report.OutcomeFailed,
-			Summary:    "t3 service install failed: " + err.Error(),
-			DurationMS: r.env.Now().Sub(start).Milliseconds(),
+		if r.insideUnit(svc.Unit) {
+			fmt.Fprintf(r.stdout, "\n%s (%s) restart pending (%s), but running inside %s.\nRun 'tend restart %s' from outside %s to apply it.\n",
+				svc.Name, svc.Unit, desc, svc.Unit, svc.Name, svc.Unit)
+			deferred = append(deferred, svc.Name)
+			stillPending = append(stillPending, pend)
+			continue
 		}
+		fmt.Fprintf(r.stdout, "\n%s (%s) restart pending (%s). Restart now? [y/N] ", svc.Name, svc.Unit, desc)
+		line, _ := reader.ReadString('\n')
+		ans := strings.ToLower(strings.TrimSpace(line))
+		if ans != "y" && ans != "yes" {
+			skipped = append(skipped, svc.Name)
+			stillPending = append(stillPending, pend)
+			continue
+		}
+		if err := r.runTTY(svc.Restart[0], svc.Restart[1:]); err != nil {
+			fmt.Fprintf(r.stderr, "tend: restart %s failed: %v\n", svc.Name, err)
+			failed = append(failed, svc.Name)
+			stillPending = append(stillPending, pend)
+			continue
+		}
+		restarted = append(restarted, svc.Name)
 	}
-	rep.Advisories.T3RestartPending = false
+
+	rep.Advisories.ServicesPending = stillPending
+	var parts []string
+	if len(restarted) > 0 {
+		parts = append(parts, "restarted: "+strings.Join(restarted, ", "))
+	}
+	if len(deferred) > 0 {
+		parts = append(parts, "deferred (inside cgroup): "+strings.Join(deferred, ", "))
+	}
+	if len(skipped) > 0 {
+		parts = append(parts, "declined: "+strings.Join(skipped, ", "))
+	}
+	if len(failed) > 0 {
+		parts = append(parts, "failed: "+strings.Join(failed, ", "))
+	}
+	outcome := report.OutcomeOK
+	switch {
+	case len(failed) > 0:
+		outcome = report.OutcomeFailed
+	case len(deferred) > 0:
+		outcome = report.OutcomeNeedsRestart
+	case len(restarted) == 0 && len(skipped) > 0:
+		outcome = report.OutcomeSkipped
+	}
 	return report.StageResult{
-		Stage:      "t3-prompt",
-		Outcome:    report.OutcomeOK,
-		Summary:    "restarted t3code.service",
+		Stage:      "services",
+		Outcome:    outcome,
+		Summary:    strings.Join(parts, "; "),
 		DurationMS: r.env.Now().Sub(start).Milliseconds(),
 	}
 }
@@ -1125,10 +1320,13 @@ func (r *runner) printHumanSummary(rep report.RunReport) {
 	fmt.Fprintf(r.stdout, "\n=== tend summary (%s, %s) ===\n", rep.Status, rep.OSBackend)
 	for _, s := range rep.Stages {
 		if s.Summary != "" {
-			fmt.Fprintf(r.stdout, "  %-12s %-14s %s\n", s.Stage, s.Outcome, s.Summary)
+			fmt.Fprintf(r.stdout, "  %-14s %-14s %s\n", s.Stage, s.Outcome, s.Summary)
 		} else {
-			fmt.Fprintf(r.stdout, "  %-12s %s\n", s.Stage, s.Outcome)
+			fmt.Fprintf(r.stdout, "  %-14s %s\n", s.Stage, s.Outcome)
 		}
+	}
+	if rep.Advisories.DualBinaryWarning != "" {
+		fmt.Fprintf(r.stdout, "\nWarning: %s\n", rep.Advisories.DualBinaryWarning)
 	}
 	if len(rep.NeedsApproval) > 0 {
 		fmt.Fprintf(r.stdout, "\nAUR packages awaiting review:\n")
@@ -1150,6 +1348,13 @@ func (r *runner) printHumanSummary(rep report.RunReport) {
 	}
 	if rep.Advisories.RebootRequired {
 		fmt.Fprintf(r.stdout, "\nReboot required: %s\n", rep.Advisories.RebootReason)
+	}
+	for _, svc := range rep.Advisories.ServicesPending {
+		if svc.HaveVersion != "" || svc.WantVersion != "" {
+			fmt.Fprintf(r.stdout, "\nService restart pending: %s (%s -> %s)\n", svc.Name, svc.HaveVersion, svc.WantVersion)
+		} else {
+			fmt.Fprintf(r.stdout, "\nService restart pending: %s (%s)\n", svc.Name, svc.Reason)
+		}
 	}
 }
 
@@ -1178,55 +1383,82 @@ func (r *runner) checkCmd(ctx context.Context, args []string) int {
 		return r.emitRunError(jsonOut, fmt.Errorf("invalid --run-id %q", runID))
 	}
 
+	cfg, cfgErr := config.Load(r.homeDir(), r.xdgConfig())
+	if cfgErr != nil {
+		cfg = config.Default()
+	}
+
 	backend, proxmox := osbackend.Detect()
+	tendBin, _, dualWarn, binErr := r.resolveTendBin()
+
 	rep := report.CheckReport{
 		SchemaVersion: report.SchemaVersion,
 		TendVersion:   r.env.Version,
+		TendBin:       tendBin,
+		Features:      cfg.Features(),
 		OSBackend:     backend,
 		Proxmox:       proxmox,
 		LockHeld:      lock.IsHeld(r.tendLockPath()),
 	}
+	if cfgErr != nil {
+		rep.ConfigError = cfgErr.Error()
+		rep.Features = report.Features{}
+	}
 	if probeSudo {
-		ok := r.probeSudo(ctx) == nil
+		ok := r.probeSudo(ctx, tendBin, binErr) == nil
 		rep.SudoReady = &ok
 	}
 
-	if pkgs, err := osbackend.CheckPackages(ctx, backend); err != nil {
-		rep.PackagesError = err.Error()
-	} else {
-		rep.PackagesPending = pkgs
-		rep.PackagesCount = len(pkgs)
-		for _, p := range pkgs {
-			if p.Major {
-				rep.PackagesMajor++
-			}
-		}
-	}
-
-	if backend == osbackend.BackendPacman {
-		if _, err := exec.LookPath("aurlock"); err == nil {
-			stdout, stderr, err := r.runCaptured(ctx, nil, "aurlock", []string{"outdated", "--json"})
-			if err != nil {
-				rep.AURError = firstErrLine(stderr, err)
+	if cfgErr == nil {
+		if cfg.Packages {
+			if pkgs, err := osbackend.CheckPackages(ctx, backend); err != nil {
+				rep.PackagesError = report.SanitizeSummary(err.Error(), 240)
 			} else {
-				var out aurlockOutdatedOut
-				if jerr := json.Unmarshal([]byte(stdout), &out); jerr != nil {
-					rep.AURError = "parse aurlock outdated json: " + jerr.Error()
-				} else {
-					rep.AUROutdated = out.Packages
+				rep.PackagesPending = pkgs
+				rep.PackagesCount = len(pkgs)
+				for _, p := range pkgs {
+					if p.Major {
+						rep.PackagesMajor++
+					}
 				}
 			}
 		}
-	}
 
-	for _, tool := range []string{"rustup", "claude", "codex", "agy", "arcus", "aurlock", "t3"} {
-		if _, err := exec.LookPath(tool); err == nil {
-			rep.Tools = append(rep.Tools, tool)
+		if backend == osbackend.BackendPacman && cfg.AUR == "aurlock" {
+			if _, err := exec.LookPath("aurlock"); err == nil {
+				stdout, stderr, err := r.runCaptured(ctx, nil, "aurlock", []string{"outdated", "--json"})
+				if err != nil {
+					rep.AURError = report.SanitizeSummary(firstErrLine(stderr, err), 240)
+				} else {
+					var out aurlockOutdatedOut
+					if jerr := json.Unmarshal([]byte(stdout), &out); jerr != nil {
+						rep.AURError = "parse aurlock outdated json: " + jerr.Error()
+					} else {
+						rep.AUROutdated = out.Packages
+					}
+				}
+			}
 		}
+
+		for _, s := range cfg.Steps {
+			if _, err := exec.LookPath(s.Run[0]); err == nil {
+				rep.Steps = append(rep.Steps, s.Name)
+			}
+		}
+
+		// Read-only OS + configured service advisories (never duplicate arcus status / dot fetch).
+		rep.Advisories = osbackend.CheckAdvisories(ctx, backend, osbackend.AdvisoryOpts{
+			IncludeOSChecks: cfg.Checks,
+			IncludeArcus:    false,
+			ArcusEnabled:    cfg.Arcus,
+			AURHelper:       cfg.AUR,
+			Services:        cfg.Services,
+			DualBinaryWarn:  dualWarn,
+		})
+	} else {
+		rep.Advisories.DualBinaryWarning = dualWarn
 	}
 
-	// Read-only OS + t3 advisories only (never duplicate arcus status / dot fetch).
-	rep.Advisories = osbackend.CheckAdvisories(ctx, backend, r.homeDir(), r.xdgConfig(), false)
 	if rs, err := report.ReadRunState(r.tendStateDir(), runID, rep.LockHeld); err == nil {
 		rep.RunState = rs
 	}
@@ -1235,11 +1467,20 @@ func (r *runner) checkCmd(ctx context.Context, args []string) int {
 		return r.writeJSON(rep)
 	}
 	fmt.Fprintf(r.stdout, "tend %s (%s)\n", rep.TendVersion, rep.OSBackend)
-	fmt.Fprintf(r.stdout, "packages pending: %d (major: %d)\n", rep.PackagesCount, rep.PackagesMajor)
-	if rep.PackagesError != "" {
-		fmt.Fprintf(r.stdout, "packages error: %s\n", rep.PackagesError)
+	if rep.ConfigError != "" {
+		fmt.Fprintf(r.stdout, "config error: %s\n", rep.ConfigError)
+		return exitFail
 	}
-	if backend == osbackend.BackendPacman {
+	if rep.Advisories.DualBinaryWarning != "" {
+		fmt.Fprintf(r.stdout, "warning: %s\n", rep.Advisories.DualBinaryWarning)
+	}
+	if cfg.Packages {
+		fmt.Fprintf(r.stdout, "packages pending: %d (major: %d)\n", rep.PackagesCount, rep.PackagesMajor)
+		if rep.PackagesError != "" {
+			fmt.Fprintf(r.stdout, "packages error: %s\n", rep.PackagesError)
+		}
+	}
+	if backend == osbackend.BackendPacman && cfg.AUR == "aurlock" {
 		fmt.Fprintf(r.stdout, "aur outdated: %d\n", len(rep.AUROutdated))
 		if rep.AURError != "" {
 			fmt.Fprintf(r.stdout, "aur error: %s\n", rep.AURError)
@@ -1248,8 +1489,12 @@ func (r *runner) checkCmd(ctx context.Context, args []string) int {
 	if rep.Advisories.RebootRequired {
 		fmt.Fprintf(r.stdout, "reboot required: %s\n", rep.Advisories.RebootReason)
 	}
-	if rep.Advisories.T3RestartPending {
-		fmt.Fprintf(r.stdout, "t3 restart pending: %s -> %s\n", rep.Advisories.T3HaveVersion, rep.Advisories.T3WantVersion)
+	for _, svc := range rep.Advisories.ServicesPending {
+		if svc.HaveVersion != "" || svc.WantVersion != "" {
+			fmt.Fprintf(r.stdout, "service restart pending: %s (%s -> %s)\n", svc.Name, svc.HaveVersion, svc.WantVersion)
+		} else {
+			fmt.Fprintf(r.stdout, "service restart pending: %s (%s)\n", svc.Name, svc.Reason)
+		}
 	}
 	return exitOK
 }
@@ -1267,6 +1512,13 @@ func (r *runner) diffAURCmd(ctx context.Context, args []string) int {
 	}
 	if len(pos) != 2 {
 		return r.emitRunError(jsonOut, errors.New("usage: tend diff-aur [--max-bytes N] [--json] [--] <pkgbase> <commit>"))
+	}
+	cfg, cfgErr := config.Load(r.homeDir(), r.xdgConfig())
+	if cfgErr != nil {
+		return r.emitRunError(jsonOut, cfgErr)
+	}
+	if cfg.AUR != "aurlock" {
+		return r.emitRunError(jsonOut, errors.New("diff-aur requires aur = \"aurlock\" in config.toml"))
 	}
 	pkgbase, commit := pos[0], pos[1]
 	if !validPkgBaseRe.MatchString(pkgbase) || !validCommitRe.MatchString(commit) {
@@ -1296,6 +1548,13 @@ func (r *runner) adviseAURCmd(ctx context.Context, args []string) int {
 	}
 	if len(pos) != 2 {
 		return r.emitRunError(jsonOut, errors.New("usage: tend advise-aur [--json] [--] <pkgbase> <commit>"))
+	}
+	cfg, cfgErr := config.Load(r.homeDir(), r.xdgConfig())
+	if cfgErr != nil {
+		return r.emitRunError(jsonOut, cfgErr)
+	}
+	if cfg.AUR != "aurlock" {
+		return r.emitRunError(jsonOut, errors.New("advise-aur requires aur = \"aurlock\" in config.toml"))
 	}
 	pkgbase, commit := pos[0], pos[1]
 	if !validPkgBaseRe.MatchString(pkgbase) || !validCommitRe.MatchString(commit) {
@@ -1341,6 +1600,13 @@ func (r *runner) approveAURCmd(ctx context.Context, args []string) int {
 	if len(pos) != 2 {
 		return r.emitRunError(jsonOut, errors.New("usage: tend approve-aur [--network] [--install] [--json] [--] <pkgbase> <commit>"))
 	}
+	cfg, cfgErr := config.Load(r.homeDir(), r.xdgConfig())
+	if cfgErr != nil {
+		return r.emitRunError(jsonOut, cfgErr)
+	}
+	if cfg.AUR != "aurlock" {
+		return r.emitRunError(jsonOut, errors.New("approve-aur requires aur = \"aurlock\" in config.toml"))
+	}
 	pkgbase, commit := pos[0], pos[1]
 	if !validPkgBaseRe.MatchString(pkgbase) || !validCommitRe.MatchString(commit) {
 		return r.emitRunError(jsonOut, fmt.Errorf("invalid pkgbase %q or commit %q", pkgbase, commit))
@@ -1367,11 +1633,14 @@ func (r *runner) approveAURCmd(ctx context.Context, args []string) int {
 		runtime.KeepAlive(lk)
 	}()
 
-	repo, err := dotgit.Discover(ctx, r.homeDir(), r.xdgConfig(), r.hostname(), true)
-	if err != nil {
-		out.Status = "blocked"
-		out.Error = err.Error()
-		return r.emitApproveResult(jsonOut, out)
+	var repo *dotgit.Repo
+	if cfg.Dotfiles != "" {
+		repo, err = dotgit.Discover(ctx, cfg.Dotfiles, r.homeDir(), r.xdgConfig(), r.hostname(), true, true)
+		if err != nil {
+			out.Status = "blocked"
+			out.Error = err.Error()
+			return r.emitApproveResult(jsonOut, out)
+		}
 	}
 
 	// If --install is requested, check pacman -Qu BEFORE mutating approved so we
@@ -1392,7 +1661,6 @@ func (r *runner) approveAURCmd(ctx context.Context, args []string) int {
 		}
 	}
 
-	// 1. Record approval pinned to <commit>.
 	apArgs := []string{"approve", "--json"}
 	if network {
 		apArgs = append(apArgs, "--network")
@@ -1400,23 +1668,23 @@ func (r *runner) approveAURCmd(ctx context.Context, args []string) int {
 	apArgs = append(apArgs, "--", pkgbase, commit)
 	if _, stderr, err := r.runCaptured(ctx, nil, "aurlock", apArgs); err != nil {
 		out.Status = "failed"
-		out.Error = firstErrLine(stderr, err)
+		out.Error = report.SanitizeSummary(firstErrLine(stderr, err), 240)
 		return r.emitApproveResult(jsonOut, out)
 	}
 	out.Approved = true
 
-	// 2. Optionally install exact reviewed commit via tend helper (only when AUR sudoers opted in).
 	if install {
-		if err := r.probeAURSudo(ctx); err != nil {
+		tendBin, _, _, binErr := r.resolveTendBin()
+		if err := r.probeAURSudo(ctx, tendBin, binErr); err != nil {
 			out.InstallState = "blocked"
-			out.InstallError = "AUR sudoers not enabled on this host (approval recorded & pushed; install via SSH): " + err.Error()
+			out.InstallError = "AUR sudoers not enabled on this host (approval recorded; install via SSH): " + err.Error()
 		} else {
-			upArgs := []string{"upgrade", "--json", "--non-interactive", "--tend-helper", "--only", pkgbase, "--commit", commit}
+			upArgs := []string{"upgrade", "--json", "--non-interactive", "--tend-bin", tendBin, "--only", pkgbase, "--commit", commit}
 			stdout, stderr, uerr := r.runCapturedUncancellable(r.stderr, "aurlock", upArgs)
 			var uRep aurlockUpgradeOut
 			if jerr := json.Unmarshal([]byte(stdout), &uRep); jerr == nil {
 				if len(uRep.Failed) > 0 {
-					msg := uRep.Failed[0].Error
+					msg := report.SanitizeSummary(uRep.Failed[0].Error, 240)
 					if isSudoError(msg) {
 						out.InstallState = "blocked"
 						out.InstallError = msg
@@ -1429,7 +1697,7 @@ func (r *runner) approveAURCmd(ctx context.Context, args []string) int {
 					out.InstallState = "ok"
 				}
 			} else if uerr != nil {
-				msg := firstErrLine(stderr, uerr)
+				msg := report.SanitizeSummary(firstErrLine(stderr, uerr), 240)
 				if isSudoError(msg) || isSudoError(stderr) {
 					out.InstallState = "blocked"
 					out.InstallError = msg
@@ -1444,15 +1712,16 @@ func (r *runner) approveAURCmd(ctx context.Context, args []string) int {
 		}
 	}
 
-	// 3. Stage 7 dot-push so the recorded approval syncs fleet-wide even if install was blocked.
-	arcusLk, aerr := lock.AcquireBlocking(r.arcusLockPath())
-	if aerr != nil {
-		out.Approvals = report.ApprovalSync{Status: "push_failed", Message: aerr.Error()}
-	} else {
-		pres := repo.PushApprovals(ctx, false)
-		_ = arcusLk.Close()
-		runtime.KeepAlive(arcusLk)
-		out.Approvals = report.ApprovalSync{Status: pres.Status, Message: pres.Message}
+	if repo != nil && repo.HasTrackedApprovals() {
+		var pres dotgit.PushResult
+		if aerr := r.withOptionalArcusLock(cfg.Arcus, func() error {
+			pres = repo.PushApprovals(ctx, false)
+			return nil
+		}); aerr != nil {
+			out.Approvals = report.ApprovalSync{Status: "push_failed", Message: aerr.Error()}
+		} else {
+			out.Approvals = report.ApprovalSync{Status: pres.Status, Message: pres.Message}
+		}
 	}
 
 	return r.emitApproveResult(jsonOut, out)
@@ -1477,40 +1746,55 @@ func (r *runner) emitApproveResult(jsonOut bool, out approveAURReport) int {
 	return exitOK
 }
 
-func (r *runner) restartT3Cmd(ctx context.Context, args []string) int {
-	fs := flag.NewFlagSet("restart-t3", flag.ContinueOnError)
+func (r *runner) restartCmd(ctx context.Context, args []string) int {
+	fs := flag.NewFlagSet("restart", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	var jsonOut bool
 	fs.BoolVar(&jsonOut, "json", false, "")
-	if err := fs.Parse(args); err != nil {
-		return r.emitRunError(jsonOut, fmt.Errorf("restart-t3: %w", err))
+	pos, err := parseFlexible(fs, args)
+	if err != nil {
+		return r.emitRunError(jsonOut, fmt.Errorf("restart: %w", err))
 	}
-	if fs.NArg() > 0 {
-		return r.emitRunError(jsonOut, errors.New("restart-t3 takes no positional arguments"))
+	if len(pos) != 1 {
+		return r.emitRunError(jsonOut, errors.New("usage: tend restart [--json] [--] <service>"))
 	}
-	if r.insideT3() {
-		return r.emitRunError(jsonOut, errors.New("refusing to restart t3code.service from inside t3code.service"))
+	name := pos[0]
+	if !config.ValidName(name) {
+		return r.emitRunError(jsonOut, fmt.Errorf("invalid service name %q", name))
 	}
-	if _, err := exec.LookPath("t3"); err != nil {
-		return r.emitRunError(jsonOut, errors.New("t3 not installed"))
+	cfg, cfgErr := config.Load(r.homeDir(), r.xdgConfig())
+	if cfgErr != nil {
+		return r.emitRunError(jsonOut, cfgErr)
+	}
+	svc, ok := cfg.ServiceByName(name)
+	if !ok {
+		return r.emitRunError(jsonOut, fmt.Errorf("service %q is not configured in config.toml", name))
+	}
+	if r.insideUnit(svc.Unit) {
+		return r.emitRunError(jsonOut, fmt.Errorf("refusing to restart %s (%s) from inside %s", svc.Name, svc.Unit, svc.Unit))
+	}
+	if _, err := exec.LookPath(svc.Restart[0]); err != nil {
+		return r.emitRunError(jsonOut, fmt.Errorf("%s not installed", svc.Restart[0]))
 	}
 	if jsonOut {
-		_, stderr, err := r.runCaptured(ctx, nil, "t3", []string{"service", "install"})
+		_, stderr, err := r.runCaptured(ctx, nil, svc.Restart[0], svc.Restart[1:])
 		if err != nil {
-			return r.emitRunError(true, errors.New(firstErrLine(stderr, err)))
+			return r.emitRunError(true, errors.New(report.SanitizeSummary(firstErrLine(stderr, err), 240)))
 		}
 		return r.writeJSON(map[string]any{
 			"schema_version": report.SchemaVersion,
 			"tend_version":   r.env.Version,
+			"service":        svc.Name,
+			"unit":           svc.Unit,
 			"status":         "completed",
-			"message":        "restarted t3code.service",
+			"message":        fmt.Sprintf("restarted %s (%s)", svc.Name, svc.Unit),
 		})
 	}
-	if err := r.runTTY("t3", []string{"service", "install"}); err != nil {
-		fmt.Fprintf(r.stderr, "tend restart-t3: %v\n", err)
+	if err := r.runTTY(svc.Restart[0], svc.Restart[1:]); err != nil {
+		fmt.Fprintf(r.stderr, "tend restart %s: %v\n", svc.Name, err)
 		return exitFail
 	}
-	fmt.Fprintln(r.stdout, "restarted t3code.service")
+	fmt.Fprintf(r.stdout, "restarted %s (%s)\n", svc.Name, svc.Unit)
 	return exitOK
 }
 

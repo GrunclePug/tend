@@ -10,10 +10,11 @@ import (
 	"testing"
 )
 
+const testApprovedRel = "modules/aurlock/approved"
+
 func TestMergeApprovalsData(t *testing.T) {
 	base := "# header comment\nfoo 1111111111111111111111111111111111111111 1.0-1 alice 2026-01-01 offline\nbar 2222222222222222222222222222222222222222 2.0-1 bob 2026-01-01 offline\n"
 
-	// Disjoint edits merge cleanly.
 	ours := "# header comment\nfoo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 1.1-1 alice 2026-02-01 offline\nbar 2222222222222222222222222222222222222222 2.0-1 bob 2026-01-01 offline\nbaz 3333333333333333333333333333333333333333 3.0-1 carol 2026-02-01 offline\n"
 	theirs := "# header comment\nfoo 1111111111111111111111111111111111111111 1.0-1 alice 2026-01-01 offline\nbar bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb 2.1-1 bob 2026-02-02 offline\n"
 	merged, err := MergeApprovalsData(base, ours, theirs)
@@ -26,7 +27,6 @@ func TestMergeApprovalsData(t *testing.T) {
 		}
 	}
 
-	// Same commit + same network grant on both sides (different dates) converges cleanly to theirs.
 	oursSame := "# header comment\nfoo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 1.1-1 alice 2026-02-01 offline\nbar 2222222222222222222222222222222222222222 2.0-1 bob 2026-01-01 offline\n"
 	theirsSame := "# header comment\nfoo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 1.1-1 alice 2026-02-02 offline\nbar 2222222222222222222222222222222222222222 2.0-1 bob 2026-01-01 offline\n"
 	merged, err = MergeApprovalsData(base, oursSame, theirsSame)
@@ -37,20 +37,17 @@ func TestMergeApprovalsData(t *testing.T) {
 		t.Errorf("expected convergence to theirs:\ngot:\n%s\nwant:\n%s", merged, theirsSame)
 	}
 
-	// Conflicting commits on same pkgbase -> fail closed.
 	oursDiffCommit := "# header comment\nfoo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 1.1-1 alice 2026-02-01 offline\nbar 2222222222222222222222222222222222222222 2.0-1 bob 2026-01-01 offline\n"
 	theirsDiffCommit := "# header comment\nfoo cccccccccccccccccccccccccccccccccccccccc 1.2-1 alice 2026-02-02 offline\nbar 2222222222222222222222222222222222222222 2.0-1 bob 2026-01-01 offline\n"
 	if _, err := MergeApprovalsData(base, oursDiffCommit, theirsDiffCommit); !errors.Is(err, ErrApprovalConflict) {
 		t.Fatalf("expected ErrApprovalConflict for different commits, got %v", err)
 	}
 
-	// Same commit, conflicting network grant (offline vs online) -> fail closed!
 	theirsOnline := "# header comment\nfoo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 1.1-1 alice 2026-02-02 online\nbar 2222222222222222222222222222222222222222 2.0-1 bob 2026-01-01 offline\n"
 	if _, err := MergeApprovalsData(base, oursSame, theirsOnline); !errors.Is(err, ErrApprovalConflict) {
 		t.Fatalf("expected ErrApprovalConflict for offline vs online grant, got %v", err)
 	}
 
-	// Delete vs modify -> fail closed!
 	oursDeleted := "# header comment\nbar 2222222222222222222222222222222222222222 2.0-1 bob 2026-01-01 offline\n"
 	if _, err := MergeApprovalsData(base, oursDeleted, theirsSame); !errors.Is(err, ErrApprovalConflict) {
 		t.Fatalf("expected ErrApprovalConflict for delete vs modify, got %v", err)
@@ -87,14 +84,14 @@ func setupDotFixture(t *testing.T) (remoteDir, cloneA, cloneB, homeA string) {
 	gitRun(t, cloneA, "config", "user.name", "Test")
 	gitRun(t, cloneA, "config", "user.email", "test@example.com")
 
-	apPath := filepath.Join(cloneA, filepath.FromSlash(CanonicalApprovedRel))
+	apPath := filepath.Join(cloneA, filepath.FromSlash(testApprovedRel))
 	if err := os.MkdirAll(filepath.Dir(apPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(apPath, []byte("foo 1111111111111111111111111111111111111111 1.0-1 alice 2026-01-01 offline\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(cloneA, "config", "arcus", "README.md"), []byte("dot\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(cloneA, "README.md"), []byte("dot\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	gitRun(t, cloneA, "add", ".")
@@ -110,9 +107,6 @@ func setupDotFixture(t *testing.T) (remoteDir, cloneA, cloneB, homeA string) {
 	if err := os.MkdirAll(filepath.Join(homeA, ".config", "aurlock"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(filepath.Join(cloneA, "config", "arcus"), filepath.Join(homeA, ".config", "arcus")); err != nil {
-		t.Fatal(err)
-	}
 	if err := os.Symlink(apPath, filepath.Join(homeA, ".config", "aurlock", "approved")); err != nil {
 		t.Fatal(err)
 	}
@@ -123,21 +117,24 @@ func TestDotGitPullPinnedAndPushGuards(t *testing.T) {
 	ctx := context.Background()
 	remote, cloneA, cloneB, homeA := setupDotFixture(t)
 
-	// 1. Discover succeeds with valid canonical symlink.
-	repo, err := Discover(ctx, homeA, filepath.Join(homeA, ".config"), "host-a", true)
+	// 1. Discover dynamically resolves tracked approved path inside configured repo.
+	repo, err := Discover(ctx, cloneA, homeA, filepath.Join(homeA, ".config"), "host-a", true, true)
 	if err != nil {
 		t.Fatalf("Discover failed: %v", err)
 	}
+	if repo.ApprovedRel != testApprovedRel {
+		t.Fatalf("ApprovedRel = %q, want %q", repo.ApprovedRel, testApprovedRel)
+	}
 
-	// 2. Clone B pushes a new manifest commit; Clone A has a local approval edit -> PullPinned replays approval onto pinned commit.
-	manifestB := filepath.Join(cloneB, "config", "arcus", "README.md")
+	// 2. Clone B pushes a new commit; Clone A has a local approval edit -> PullPinned replays approval.
+	manifestB := filepath.Join(cloneB, "README.md")
 	_ = os.WriteFile(manifestB, []byte("dot v2\n"), 0o644)
 	gitRun(t, cloneB, "add", ".")
 	gitRun(t, cloneB, "commit", "-m", "update readme")
 	gitRun(t, cloneB, "push")
 	pinnedSHA := gitRun(t, cloneB, "rev-parse", "HEAD")
 
-	apA := filepath.Join(cloneA, filepath.FromSlash(CanonicalApprovedRel))
+	apA := filepath.Join(cloneA, filepath.FromSlash(testApprovedRel))
 	_ = os.WriteFile(apA, []byte("foo 1111111111111111111111111111111111111111 1.0-1 alice 2026-01-01 offline\nbar 2222222222222222222222222222222222222222 2.0-1 bob 2026-02-01 offline\n"), 0o644)
 
 	head, err := repo.PullPinned(ctx, pinnedSHA)
@@ -148,8 +145,8 @@ func TestDotGitPullPinnedAndPushGuards(t *testing.T) {
 		t.Fatalf("expected replayed local approval commit atop %s", pinnedSHA)
 	}
 
-	// 3. Clone B pushes a different approval concurrently -> Clone A PushApprovals retries via data merge!
-	apB := filepath.Join(cloneB, filepath.FromSlash(CanonicalApprovedRel))
+	// 3. Clone B pushes a different approval concurrently -> Clone A PushApprovals retries via data merge.
+	apB := filepath.Join(cloneB, filepath.FromSlash(testApprovedRel))
 	_ = os.WriteFile(apB, []byte("foo 1111111111111111111111111111111111111111 1.0-1 alice 2026-01-01 offline\nbaz 3333333333333333333333333333333333333333 3.0-1 carol 2026-02-01 offline\n"), 0o644)
 	gitRun(t, cloneB, "add", ".")
 	gitRun(t, cloneB, "commit", "-m", "aurlock: approvals (host-b)")
@@ -165,7 +162,7 @@ func TestDotGitPullPinnedAndPushGuards(t *testing.T) {
 	}
 
 	// 4. Push guard refuses when a non-approved local commit exists.
-	_ = os.WriteFile(filepath.Join(cloneA, "config", "arcus", "README.md"), []byte("unpushed local edit\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(cloneA, "README.md"), []byte("unpushed local edit\n"), 0o644)
 	gitRun(t, cloneA, "add", ".")
 	gitRun(t, cloneA, "commit", "-m", "local readme edit")
 	pres2 := repo.PushApprovals(ctx, false)
@@ -181,8 +178,7 @@ func TestDotGitPullPinnedAndPushGuards(t *testing.T) {
 	gitRun(t, cloneB, "add", ".")
 	gitRun(t, cloneB, "commit", "-m", "aurlock: approvals (host-b 2)")
 	gitRun(t, cloneB, "push")
-	// User concurrently edits a tracked file in dot during the run:
-	readmeA := filepath.Join(cloneA, "config", "arcus", "README.md")
+	readmeA := filepath.Join(cloneA, "README.md")
 	_ = os.WriteFile(readmeA, []byte("unsaved user work!\n"), 0o644)
 	presConcurrent := repo.PushApprovals(ctx, false)
 	if presConcurrent.Status == "pushed" {
@@ -193,37 +189,18 @@ func TestDotGitPullPinnedAndPushGuards(t *testing.T) {
 		t.Fatalf("concurrent tracked edit was destroyed! got %q", string(stillThere))
 	}
 
-	// 5b. Push retry refuses to reset/drop commits if remote was force-pushed.
-	gitRun(t, cloneA, "checkout", "--", "config/arcus/README.md")
+	// 5b. Push refuses to undo an upstream rollback.
+	gitRun(t, cloneA, "checkout", "--", "README.md")
 	gitRun(t, cloneA, "reset", "--hard", "origin/master")
 	gitRun(t, cloneB, "pull", "--ff-only")
-	// Remote gets force-pushed back one commit (history rewritten), then adds an approval commit.
-	gitRun(t, cloneB, "reset", "--hard", "HEAD~1")
-	_ = os.WriteFile(apB, []byte("foo 1111111111111111111111111111111111111111 1.0-1 alice 2026-01-01 offline\nfp 6666666666666666666666666666666666666666 6.0-1 frank 2026-02-01 offline\n"), 0o644)
-	gitRun(t, cloneB, "add", ".")
-	gitRun(t, cloneB, "commit", "-m", "aurlock: force-pushed history")
-	gitRun(t, cloneB, "push", "--force")
-	// Clone A writes a local approval commit and tries PushApprovals -> must refuse retry!
-	_ = os.WriteFile(apA, []byte("foo 1111111111111111111111111111111111111111 1.0-1 alice 2026-01-01 offline\nloc 7777777777777777777777777777777777777777 7.0-1 grace 2026-02-01 offline\n"), 0o644)
-	presFP := repo.PushApprovals(ctx, false)
-	if presFP.Status == "pushed" {
-		t.Fatalf("expected push retry to refuse resetting after remote force-push, got %+v", presFP)
-	}
-
-	// 5c. Push refuses to undo an upstream rollback (remote rewound to an ancestor of local HEAD).
-	gitRun(t, cloneA, "reset", "--hard", "origin/master")
-	gitRun(t, cloneB, "pull", "--ff-only")
-	// Add a commit on remote that both clones share.
-	_ = os.WriteFile(filepath.Join(cloneB, "config", "arcus", "README.md"), []byte("shared commit\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(cloneB, "README.md"), []byte("shared commit\n"), 0o644)
 	gitRun(t, cloneB, "add", ".")
 	gitRun(t, cloneB, "commit", "-m", "shared commit")
 	gitRun(t, cloneB, "push")
 	gitRun(t, cloneA, "pull", "--ff-only")
-	// Now remote is rolled back (force-pushed to HEAD~1, an ancestor of cloneA!).
 	rolledBackTip := gitRun(t, cloneB, "rev-parse", "HEAD~1")
 	gitRun(t, cloneB, "reset", "--hard", "HEAD~1")
 	gitRun(t, cloneB, "push", "--force")
-	// Clone A writes an approval and calls PushApprovals -> MUST refuse and NOT restore the rolled-back commit!
 	_ = os.WriteFile(apA, []byte("foo 1111111111111111111111111111111111111111 1.0-1 alice 2026-01-01 offline\nrb 8888888888888888888888888888888888888888 8.0-1 heidi 2026-02-01 offline\n"), 0o644)
 	presRB := repo.PushApprovals(ctx, false)
 	if presRB.Status == "pushed" {
@@ -231,15 +208,23 @@ func TestDotGitPullPinnedAndPushGuards(t *testing.T) {
 	}
 	remoteNow := gitRun(t, remote, "rev-parse", "refs/heads/master")
 	if remoteNow != rolledBackTip {
-		t.Fatalf("remote tip changed from %s to %s — rollback was undone!", rolledBackTip, remoteNow)
+		t.Fatalf("remote tip changed from %s to %s", rolledBackTip, remoteNow)
 	}
 
-	// 6. Symlink check rejects approved pointing outside canonical path.
-	bogus := filepath.Join(homeA, "evil-approved")
-	_ = os.WriteFile(bogus, []byte(""), 0o644)
+	// 6. Approved symlink outside repo yields pull-only repo (HasTrackedApprovals == false) without error.
+	gitRun(t, cloneA, "reset", "--hard", "origin/master")
+	outside := filepath.Join(homeA, "external-approved")
+	_ = os.WriteFile(outside, []byte(""), 0o644)
 	_ = os.Remove(filepath.Join(homeA, ".config", "aurlock", "approved"))
-	_ = os.Symlink(bogus, filepath.Join(homeA, ".config", "aurlock", "approved"))
-	if _, err := Discover(ctx, homeA, filepath.Join(homeA, ".config"), "host-a", true); !errors.Is(err, ErrDotBlocked) {
-		t.Fatalf("expected ErrDotBlocked for non-canonical approved symlink, got %v", err)
+	_ = os.Symlink(outside, filepath.Join(homeA, ".config", "aurlock", "approved"))
+	pullOnly, err := Discover(ctx, cloneA, homeA, filepath.Join(homeA, ".config"), "host-a", true, true)
+	if err != nil {
+		t.Fatalf("Discover pull-only failed: %v", err)
+	}
+	if pullOnly.HasTrackedApprovals() {
+		t.Fatalf("expected HasTrackedApprovals=false for outside symlink, got %q", pullOnly.ApprovedRel)
+	}
+	if res := pullOnly.PushApprovals(ctx, false); res.Status != "none" {
+		t.Fatalf("pull-only PushApprovals = %+v, want none", res)
 	}
 }

@@ -158,6 +158,15 @@ func (r *runner) updateCmd(ctx context.Context, args []string) int {
 		fmt.Fprintf(r.stderr, "tend update: version %q is not a release build; rebuild from source instead\n", r.env.Version)
 		return exitFail
 	}
+	tendBin, managedByPkg, _, binErr := r.resolveTendBin()
+	if managedByPkg {
+		fmt.Fprintf(r.stderr, "tend update: %s is package-managed; update it via your package manager or arcus instead\n", BinPathUsr)
+		return exitFail
+	}
+	if binErr != nil || tendBin == "" {
+		fmt.Fprintf(r.stderr, "tend update: self-update is only supported for standalone installs at %s (%v)\n", BinPathUsrLocal, binErr)
+		return exitFail
+	}
 
 	uCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
@@ -181,7 +190,7 @@ func (r *runner) updateCmd(ctx context.Context, args []string) int {
 	}
 
 	assetName := fmt.Sprintf("tend-%s-%s", runtime.GOOS, runtime.GOARCH)
-	fmt.Fprintf(r.stdout, "Update %s from %s to %s (%s).\n", r.env.TendBin, r.env.Version, wantVer, assetName)
+	fmt.Fprintf(r.stdout, "Update %s from %s to %s (%s).\n", tendBin, r.env.Version, wantVer, assetName)
 	if dry {
 		return exitOK
 	}
@@ -243,10 +252,10 @@ func (r *runner) updateCmd(ctx context.Context, args []string) int {
 		return exitFail
 	}
 
-	if err := r.runTTY("sudo", []string{"install", "-m", "0755", "-o", "root", "-g", "root", tmpBin, r.env.TendBin}); err != nil {
+	if err := r.runTTY("sudo", []string{"install", "-m", "0755", "-o", "root", "-g", "root", tmpBin, tendBin}); err != nil {
 		fmt.Fprintf(r.stderr, "tend update: install failed: %v\n", err)
 		return exitFail
 	}
-	fmt.Fprintf(r.stdout, "Updated %s to %s.\n", r.env.TendBin, wantVer)
+	fmt.Fprintf(r.stdout, "Updated %s to %s.\n", tendBin, wantVer)
 	return exitOK
 }

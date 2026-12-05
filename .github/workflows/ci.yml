@@ -1,51 +1,47 @@
-name: CI
+# Lint, test, and smoke-test every push and pull request.
+# A v* tag also builds static binaries and publishes a GitHub release.
+name: ci
 
 on:
   push:
     branches: [master]
-    tags: ['v*']
+    tags: ["v*"]
   pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - run: go vet ./...
-      - run: go run honnef.co/go/tools/cmd/staticcheck@latest ./...
-      - run: go test -race -count=1 ./...
-      - run: make release-binaries VERSION="${GITHUB_REF_NAME#v}"
+      - run: make ci
+      - run: make release-binaries
       - name: Debian/Ubuntu container smoke tests
         run: ./test/apt/smoke.sh dist/tend-linux-amd64
-      - uses: actions/upload-artifact@v4
-        if: startsWith(github.ref, 'refs/tags/v')
-        with:
-          name: tend-release-dist
-          path: dist/
 
   release:
-    needs: test
     if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          name: tend-release-dist
-          path: dist
-      - name: Publish GitHub Release
+          go-version-file: go.mod
+      - name: Tag matches VERSION
+        run: test "$GITHUB_REF_NAME" = "v$(sed -n 's/^VERSION *= *//p' config.mk)"
+      - run: make release-binaries
+      - name: Publish
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          gh release create "$GITHUB_REF_NAME" \
-            dist/tend-linux-amd64 \
-            dist/tend-linux-arm64 \
-            dist/SHA256SUMS \
-            --verify-tag \
-            --title "$GITHUB_REF_NAME" \
-            --generate-notes
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh release create "$GITHUB_REF_NAME" --verify-tag
+          --title "tend ${GITHUB_REF_NAME#v}" --generate-notes
+          dist/tend-linux-amd64 dist/tend-linux-arm64 dist/SHA256SUMS

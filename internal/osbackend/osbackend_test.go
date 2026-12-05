@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/grunclepug/tend/internal/config"
 )
 
 func writeFakeBin(t *testing.T, dir, name, script string) {
@@ -15,7 +17,7 @@ func writeFakeBin(t *testing.T, dir, name, script string) {
 	}
 }
 
-func TestCheckPackagesAndT3Drift(t *testing.T) {
+func TestCheckPackagesAndGenericServices(t *testing.T) {
 	ctx := context.Background()
 	binDir := t.TempDir()
 	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
@@ -44,16 +46,38 @@ EOF`)
 		t.Fatalf("unexpected apt updates: %+v", aptPkgs)
 	}
 
-	// Fake t3 drift detection.
-	home := t.TempDir()
-	unitDir := filepath.Join(home, ".config", "systemd", "user")
-	_ = os.MkdirAll(unitDir, 0o755)
-	_ = os.WriteFile(filepath.Join(unitDir, "t3code.service"),
-		[]byte("[Service]\nExecStart=/home/user/.local/share/t3/runtime/versions/0.1.12/t3 serve\n"), 0o644)
-	writeFakeBin(t, binDir, "t3", `echo "t3 v0.1.13"`)
+	// Generic [[service]] checks: exit 0 = clean, exit 1 = pending, exit 2 = ignored error.
+	writeFakeBin(t, binDir, "svc-current", `exit 0`)
+	writeFakeBin(t, binDir, "svc-ver-stale", `printf '0.1.12 -> 0.1.13\n'; exit 1`)
+	writeFakeBin(t, binDir, "svc-reason-stale", `printf 'binary replaced on disk\n'; exit 1`)
+	writeFakeBin(t, binDir, "svc-broken", `exit 2`)
 
-	have, want, drifted := CheckT3ServiceDrift(ctx, home, filepath.Join(home, ".config"))
-	if !drifted || have != "0.1.12" || want != "0.1.13" {
-		t.Fatalf("CheckT3ServiceDrift = (%q, %q, %v), want (0.1.12, 0.1.13, true)", have, want, drifted)
+	pending := CheckServices(ctx, []config.Service{
+		{Name: "ok", Unit: "ok.service", Check: []string{"svc-current"}},
+		{Name: "app", Unit: "app.service", Check: []string{"svc-ver-stale"}},
+		{Name: "worker", Unit: "worker.service", Check: []string{"svc-reason-stale"}},
+		{Name: "errsvc", Unit: "err.service", Check: []string{"svc-broken"}},
+	})
+	if len(pending) != 2 {
+		t.Fatalf("expected 2 pending services, got %+v", pending)
+	}
+	if pending[0].Name != "app" || pending[0].HaveVersion != "0.1.12" || pending[0].WantVersion != "0.1.13" {
+		t.Fatalf("unexpected version-parsed service: %+v", pending[0])
+	}
+	if pending[1].Name != "worker" || pending[1].Reason != "binary replaced on disk" {
+		t.Fatalf("unexpected reason service: %+v", pending[1])
+	}
+}
+
+func TestCgroupMatchesUnitExactSegment(t *testing.T) {
+	cg := "0::/user.slice/user-1000.slice/user@1000.service/app.slice/myapp.service\n"
+	if !CgroupMatchesUnit(cg, "myapp.service") {
+		t.Fatal("expected exact unit segment match")
+	}
+	if CgroupMatchesUnit(cg, "app.service") {
+		t.Fatal("substring match should not match myapp.service")
+	}
+	if CgroupMatchesUnit(cg, "my") {
+		t.Fatal("prefix substring should not match")
 	}
 }

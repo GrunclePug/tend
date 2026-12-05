@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-const SchemaVersion = 1
+const SchemaVersion = 2
 
 // Outcome is the closed set of stage outcomes emitted by tend.
 type Outcome string
@@ -29,6 +29,14 @@ const (
 	OutcomeBlocked       Outcome = "blocked"
 	OutcomeFailed        Outcome = "failed"
 )
+
+// Features summarizes which built-in integrations are enabled in config.toml.
+type Features struct {
+	Packages bool   `json:"packages"`
+	Dotfiles bool   `json:"dotfiles"`
+	Arcus    bool   `json:"arcus"`
+	AUR      string `json:"aur,omitempty"`
+}
 
 type StageResult struct {
 	Stage      string  `json:"stage"`
@@ -70,17 +78,25 @@ type RebuildItem struct {
 	Hint    string `json:"hint,omitempty"`
 }
 
+// ServicePending reports a configured watched service that needs a restart.
+type ServicePending struct {
+	Name        string `json:"name"`
+	Unit        string `json:"unit"`
+	HaveVersion string `json:"have_version,omitempty"`
+	WantVersion string `json:"want_version,omitempty"`
+	Reason      string `json:"reason,omitempty"`
+}
+
 type Advisories struct {
-	DoctorIssues     int           `json:"doctor_issues"`
-	DoctorOutput     string        `json:"doctor_output,omitempty"`
-	ArcusUpdateAvail string        `json:"arcus_update_available,omitempty"`
-	PacnewFiles      []string      `json:"pacnew_files,omitempty"`
-	RebuildPackages  []RebuildItem `json:"rebuild_packages,omitempty"`
-	RebootRequired   bool          `json:"reboot_required"`
-	RebootReason     string        `json:"reboot_reason,omitempty"`
-	T3RestartPending bool          `json:"t3_restart_pending"`
-	T3HaveVersion    string        `json:"t3_have_version,omitempty"`
-	T3WantVersion    string        `json:"t3_want_version,omitempty"`
+	DoctorIssues      int              `json:"doctor_issues"`
+	DoctorOutput      string           `json:"doctor_output,omitempty"`
+	ArcusUpdateAvail  string           `json:"arcus_update_available,omitempty"`
+	PacnewFiles       []string         `json:"pacnew_files,omitempty"`
+	RebuildPackages   []RebuildItem    `json:"rebuild_packages,omitempty"`
+	RebootRequired    bool             `json:"reboot_required"`
+	RebootReason      string           `json:"reboot_reason,omitempty"`
+	ServicesPending   []ServicePending `json:"services_pending,omitempty"`
+	DualBinaryWarning string           `json:"dual_binary_warning,omitempty"`
 }
 
 type ApprovalSync struct {
@@ -94,7 +110,7 @@ type RunReport struct {
 	RunID         string        `json:"run_id"`
 	Host          string        `json:"host"`
 	OSBackend     string        `json:"os_backend"`
-	Status        string        `json:"status"` // running, completed, failed, blocked
+	Status        string        `json:"status"` // running, completed, failed, blocked, interrupted
 	StartedAt     time.Time     `json:"started_at"`
 	FinishedAt    *time.Time    `json:"finished_at,omitempty"`
 	Stages        []StageResult `json:"stages"`
@@ -106,6 +122,9 @@ type RunReport struct {
 type CheckReport struct {
 	SchemaVersion   int             `json:"schema_version"`
 	TendVersion     string          `json:"tend_version"`
+	TendBin         string          `json:"tend_bin,omitempty"`
+	ConfigError     string          `json:"config_error,omitempty"`
+	Features        Features        `json:"features"`
 	OSBackend       string          `json:"os_backend"`
 	Proxmox         bool            `json:"proxmox"`
 	SudoReady       *bool           `json:"sudo_ready,omitempty"`
@@ -115,17 +134,57 @@ type CheckReport struct {
 	PackagesError   string          `json:"packages_error,omitempty"`
 	AUROutdated     []AURPending    `json:"aur_outdated,omitempty"`
 	AURError        string          `json:"aur_error,omitempty"`
-	Tools           []string        `json:"tools,omitempty"`
+	Steps           []string        `json:"steps,omitempty"`
 	Advisories      Advisories      `json:"advisories"`
 	LockHeld        bool            `json:"lock_held"`
 	RunState        *RunReport      `json:"run_state,omitempty"`
 }
 
-var validRunIDRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+var (
+	validRunIDRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+	ansiCSIRe    = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
+)
 
 // ValidRunID reports whether id is safe as a run state filename component.
 func ValidRunID(id string) bool {
 	return validRunIDRe.MatchString(id) && id != "." && id != ".."
+}
+
+// SanitizeSummary strips ANSI escapes and control characters, collapses
+// whitespace to single spaces, and caps the result to maxRunes runes.
+func SanitizeSummary(s string, maxRunes int) string {
+	if s == "" {
+		return ""
+	}
+	s = ansiCSIRe.ReplaceAllString(s, "")
+	var b strings.Builder
+	b.Grow(len(s))
+	lastSpace := false
+	for _, r := range s {
+		if r == '\n' || r == '\r' || r == '\t' || r == ' ' {
+			if !lastSpace && b.Len() > 0 {
+				b.WriteByte(' ')
+				lastSpace = true
+			}
+			continue
+		}
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+		lastSpace = false
+	}
+	out := strings.TrimSpace(b.String())
+	if maxRunes > 0 {
+		runes := []rune(out)
+		if len(runes) > maxRunes {
+			if maxRunes > 1 {
+				return string(runes[:maxRunes-1]) + "…"
+			}
+			return string(runes[:maxRunes])
+		}
+	}
+	return out
 }
 
 const maxRetainedRuns = 20

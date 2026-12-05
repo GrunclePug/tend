@@ -28,18 +28,19 @@ const (
 
 // Env holds injected process dependencies so tend can be tested end-to-end.
 type Env struct {
-	Args           []string
-	Stdin          io.Reader
-	Stdout         io.Writer
-	Stderr         io.Writer
-	TTY            bool
-	Getenv         func(string) string
-	Version        string
-	TendBin        string // defaults to /usr/local/bin/tend for sudo exec-system calls
-	StopAfterStage <-chan struct{}
-	Now            func() time.Time
-	Hostname       func() (string, error)
-	InsideT3Cgroup func() bool
+	Args              []string
+	Stdin             io.Reader
+	Stdout            io.Writer
+	Stderr            io.Writer
+	TTY               bool
+	Getenv            func(string) string
+	Version           string
+	TendBin           string // test override; production resolves os.Executable against /usr/bin/tend and /usr/local/bin/tend
+	DualBinaryWarning string // test override for dual-binary advisory
+	StopAfterStage    <-chan struct{}
+	Now               func() time.Time
+	Hostname          func() (string, error)
+	InsideUnitCgroup  func(unit string) bool
 }
 
 type runner struct {
@@ -92,9 +93,6 @@ func Run(ctx context.Context, env Env) int {
 	if env.Hostname == nil {
 		env.Hostname = os.Hostname
 	}
-	if env.TendBin == "" {
-		env.TendBin = "/usr/local/bin/tend"
-	}
 	if env.Version == "" {
 		env.Version = "dev"
 	}
@@ -119,8 +117,8 @@ func Run(ctx context.Context, env Env) int {
 		return r.adviseAURCmd(ctx, args[1:])
 	case "approve-aur":
 		return r.approveAURCmd(ctx, args[1:])
-	case "restart-t3":
-		return r.restartT3Cmd(ctx, args[1:])
+	case "restart":
+		return r.restartCmd(ctx, args[1:])
 	case "update":
 		return r.updateCmd(ctx, args[1:])
 	case "version", "-version", "--version":
@@ -131,7 +129,6 @@ func Run(ctx context.Context, env Env) int {
 		return exitOK
 	default:
 		if strings.HasPrefix(args[0], "-") {
-			// Allow shorthand flags directly on `tend`, e.g. `tend --skip packages`.
 			return r.runCmd(ctx, args)
 		}
 		fmt.Fprintf(r.stderr, "tend: unknown command %q\n", args[0])
@@ -144,13 +141,13 @@ func (r *runner) printUsage() {
 	fmt.Fprint(r.stderr, `usage: tend [command] [flags]
 
 commands:
-  run          run the full multi-stage system update (default)
+  run          run the configured multi-stage system update (default)
   check        read-only status check (packages, AUR, advisories, last run)
-  diff-aur     show AUR package diff for <pkgbase> <commit>
-  advise-aur   request AI second opinion for <pkgbase> <commit>
+  diff-aur     show AUR package diff for <pkgbase> <commit> (requires aur = "aurlock")
+  advise-aur   request AI second opinion for <pkgbase> <commit> (requires aur = "aurlock")
   approve-aur  approve (and optionally install + push) <pkgbase> <commit>
-  restart-t3   reinstall/restart t3code.service (refused inside t3code.service)
-  update       checksum-verified self-update of /usr/local/bin/tend
+  restart      restart a configured [[service]] by name (refused inside its cgroup)
+  update       checksum-verified self-update of standalone /usr/local/bin/tend
   version      print tend version
 `)
 }
@@ -278,7 +275,17 @@ func (r *runner) runTTY(name string, args []string, extraEnv ...string) error {
 // line limit) with WaitDelay so background daemons inheriting stdout/stderr can
 // never hang tend.lock forever.
 func (r *runner) runCaptured(ctx context.Context, streamStderr io.Writer, name string, args []string, extraEnv ...string) (stdout, stderr string, err error) {
-	return r.execCaptured(exec.CommandContext(ctx, name, args...), streamStderr, extraEnv...)
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM); err == nil {
+				return nil
+			}
+			return cmd.Process.Kill()
+		}
+		return nil
+	}
+	return r.execCaptured(cmd, streamStderr, extraEnv...)
 }
 
 // runCapturedUncancellable executes a child without context cancellation (for

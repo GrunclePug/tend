@@ -62,7 +62,14 @@ func defaultDeps(stdout, stderr io.Writer) Deps {
 		IsProxmox:    detectProxmoxRoot,
 		StageBaseDir: "/var/tmp",
 		RunCmd: func(name string, args []string, extraEnv []string) error {
-			cmd := exec.Command(name, args...)
+			bin := name
+			switch name {
+			case "pacman":
+				bin = "/usr/bin/pacman"
+			case "apt-get":
+				bin = "/usr/bin/apt-get"
+			}
+			cmd := exec.Command(bin, args...)
 			cmd.Env = append(os.Environ(), extraEnv...)
 			cmd.Stdin = nil
 			cmd.Stdout = stdout
@@ -296,7 +303,7 @@ func detectProxmoxRoot() bool {
 	if fi, err := os.Stat("/etc/pve"); err == nil && fi.IsDir() {
 		return true
 	}
-	cmd := exec.Command("dpkg-query", "-W", "-f=${Status}", "pve-manager")
+	cmd := exec.Command("/usr/bin/dpkg-query", "-W", "-f=${Status}", "pve-manager")
 	out, err := cmd.Output()
 	return err == nil && strings.Contains(string(out), "install ok installed")
 }

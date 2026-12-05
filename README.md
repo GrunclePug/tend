@@ -1,12 +1,32 @@
 # tend
 
-Unified, zero-dependency Go system updater for Arch Linux, Debian 13 (Trixie), Ubuntu 24.04 (Noble), and Ubuntu 26.04 (Resolute).
+A configurable multi-distro system update workflow manager for Arch Linux, Debian, and Ubuntu.
 
-`tend` coordinates `dot` git synchronization, OS repo upgrades (`pacman` / `apt-get`), Rust toolchains (`rustup`), CLI tools (`claude`, `codex`, `agy`), `arcus`, `aurlock` (Arch), read-only post-upgrade advisories, and `t3code.service` restarts — interactively on a terminal or unattended over SSH via Backplane.
+## Overview
 
-## Install
+`tend` coordinates OS package upgrades, optional dotfiles git sync, optional [`arcus`](https://github.com/grunclepug/arcus) and AUR updates, custom user-space updaters, read-only post-upgrade health checks, and watched systemd service restarts through one deterministic pipeline. With no configuration file, it runs only OS package upgrades and OS post-checks; personal workflows live in `~/.config/tend/config.toml`. It runs interactively in a terminal or unattended over SSH with structured JSON reporting, and ships as a single static pure-Go binary.
 
-Static `CGO_ENABLED=0` binaries (`linux/amd64` and `linux/arm64`) are published on GitHub Releases and installed root-owned at `/usr/local/bin/tend`:
+## Features
+
+* **Fixed safe backbone**: enforces safe update ordering (dotfiles pull before config, OS repo upgrades before AUR with Arch partial-upgrade guards, approval push even after partial failures, read-only post-checks last, and service restarts only interactively or via explicit subcommand).
+* **Zero-config by default**: with no `config.toml`, runs only `pacman` or `apt-get` upgrades and OS health advisories (`.pacnew`/`.dpkg-dist`/`.ucf-dist`, `checkrebuild`, kernel reboot checks) with no personal defaults hardcoded.
+* **Configurable user updaters**: define ordered `[[step]]` entries anchored after `packages` or `aur` using explicit argv arrays (never `sh -c`), automatic skipping when a tool is not installed, optional `required` and `interactive` flags, and bounded timeouts in unattended mode.
+* **Watched service restarts**: configure `[[service]]` entries with custom drift-check commands and exact `/proc/self/cgroup` self-restart refusal, prompted interactively at the end of a run or invoked explicitly via `tend restart <name>`.
+* **Optional dotfiles, `arcus`, and AUR integration**: fast-forward dotfiles sync with deterministic 6-column `aurlock` approval merging (derived automatically from `~/.config/aurlock/approved`), `arcus apply` / `-plan-hash` support, and `aurlock` (unattended or interactive) plus `yay`/`paru` (interactive only).
+* **Scoped root boundary**: `tend exec-system` runs ahead of config loading, scrubs its environment, parses strict positional arguments, and only executes fixed OS package operations — never user commands from `config.toml`.
+* **Disconnect-safe unattended runs**: absorbs `SIGHUP`/`SIGPIPE` in `--non-interactive`/`--json` mode, isolates transactions from SSH drops, and persists atomic run state under `~/.local/state/tend/runs/`.
+* **Single static binary**: pure Go (`CGO_ENABLED=0`) with one runtime dependency (`github.com/BurntSushi/toml`).
+
+## Installation
+
+### Requirements
+
+* Arch Linux, Debian 13, Ubuntu 24.04, or Ubuntu 26.04 with `sudo`
+* To build from source: Go 1.27.3 or newer and Make
+
+### Download
+
+Each GitHub release publishes static `linux/amd64` and `linux/arm64` binaries plus `SHA256SUMS`:
 
 ```sh
 ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
@@ -15,41 +35,111 @@ TMP=$(mktemp -d)
 curl -fsSL "https://github.com/grunclepug/tend/releases/download/${VER}/SHA256SUMS" -o "$TMP/SHA256SUMS" &&
   curl -fsSL "https://github.com/grunclepug/tend/releases/download/${VER}/tend-linux-${ARCH}" -o "$TMP/tend-linux-${ARCH}" &&
   (cd "$TMP" && sha256sum -c --ignore-missing SHA256SUMS) &&
-  sudo install -m 0755 -o root -g root "$TMP/tend-linux-${ARCH}" /usr/local/bin/tend
-rm -rf "$TMP"
+  sudo install -m 0755 -o root -g root "$TMP/tend-linux-${ARCH}" /usr/local/bin/tend &&
+  rm -rf "$TMP"
 ```
+
+### Build
+
+```sh
+git clone https://github.com/grunclepug/tend.git
+cd tend
+make build
+sudo make install    # installs to /usr/local/bin/tend (or PREFIX=/usr for package builds)
+```
+
+Standalone installs at `/usr/local/bin/tend` can update in place with `tend update`. Package-managed installs at `/usr/bin/tend` refuse `tend update` so the package manager stays authoritative.
 
 ## Usage
 
 ```sh
-tend                                        # interactive full update
-tend --skip packages                        # skip OS repo upgrade
-tend check --json                           # read-only status check
-tend diff-aur <pkgbase> <commit> --json     # inspect AUR diff
+tend                                        # interactive run of the configured workflow
+tend --skip packages                        # skip OS package upgrades
+tend --only rustup,flatpak                  # run specific stages or configured steps
+tend check --json                           # read-only pending updates, advisories, and last run
+tend restart <service>                      # restart a configured [[service]] outside its cgroup
+tend diff-aur <pkgbase> <commit> --json     # inspect AUR diff (requires aur = "aurlock")
 tend advise-aur <pkgbase> <commit> --json   # AI second opinion via aurlock
 tend approve-aur <pkgbase> <commit> --install --json
-tend restart-t3                             # restart t3code.service outside its cgroup
-tend update                                 # checksum-verified self-update (manual sudo)
+tend update                                 # checksum-verified self-update (/usr/local/bin/tend only)
+tend version                                # print version and exit
 ```
 
-## Opt-in `sudoers` Rules (Per-Host Only)
+### Configuration
 
-`tend` never deploys `sudoers` rules automatically. On hosts where unattended remote updates are opted in, install the appropriate snippet under `/etc/sudoers.d/tend` (`chmod 0440`) and validate with `sudo visudo -cf /etc/sudoers.d/tend`:
+`tend` reads `~/.config/tend/config.toml` (honoring `XDG_CONFIG_HOME`) once at startup before any dotfiles pull. Unknown keys are rejected. Every key is optional:
+
+```toml
+packages = true              # Arch pacman / Debian & Ubuntu apt-get (default: true)
+checks   = true              # OS config drift, checkrebuild, reboot checks (default: true)
+dotfiles = "~/dotfiles"      # optional git checkout: pull before updates, push tracked aurlock approvals
+arcus    = false             # optional arcus apply + arcus doctor integration (default: false)
+aur      = "aurlock"         # optional Arch AUR helper: "aurlock" | "yay" | "paru" (default: "")
+
+[[step]]
+name = "rustup"              # ^[a-z0-9][a-z0-9-]{0,31}$; usable in --only / --skip
+run  = ["rustup", "update", "stable"]
+# after       = "packages"   # "packages" (default) | "aur"
+# required    = false        # true aborts remaining upgrade stages on failure
+# interactive = false        # true skips in --non-interactive runs
+# timeout     = "30m"        # unattended timeout (1s..4h, default 30m)
+
+[[step]]
+name  = "flatpak"
+run   = ["flatpak", "update", "--user", "-y"]
+after = "aur"
+
+[[service]]
+name    = "myapp"
+unit    = "myapp.service"          # systemd --user unit; exact cgroup self-restart guard
+check   = ["myapp-check-stale"]    # exit 0 current, exit 1 pending (optional stdout "have -> want")
+restart = ["systemctl", "--user", "restart", "myapp.service"]
+```
+
+Steps and service commands run as the invoking user — `tend` refuses to execute config-driven subcommands as root (`EUID 0`), and `config.toml` rejects direct privilege escalators (`sudo`, `doas`, `pkexec`, `su`, `run0`) in `argv[0]` as a sanity lint. Missing executables in optional `[[step]]` entries skip cleanly so one `config.toml` can be shared across machines (a missing executable in a `required = true` step fails the run). Leading `~/` is expanded in `dotfiles` and command executable paths (`argv[0]`).
+
+## Opt-in `sudoers` Rules
+
+`tend` never deploys `sudoers` rules automatically. On hosts opted into unattended remote updates, install `/etc/sudoers.d/tend` (`chmod 0440`) matching the single installed binary path (`/usr/bin/tend` for package-managed Arch builds, or `/usr/local/bin/tend` for standalone installs) and validate with `sudo visudo -cf /etc/sudoers.d/tend`:
 
 ```sudoers
-# Arch Linux — official repo upgrades only:
-<user> ALL=(root) NOPASSWD: /usr/local/bin/tend exec-system -proto 1 -op probe
-<user> ALL=(root) NOPASSWD: /usr/local/bin/tend exec-system -proto 1 -op pacman-upgrade
+# Arch Linux — official repo upgrades only (replace /usr/bin/tend with /usr/local/bin/tend if standalone):
+<user> ALL=(root) NOPASSWD: /usr/bin/tend exec-system -proto 1 -op probe
+<user> ALL=(root) NOPASSWD: /usr/bin/tend exec-system -proto 1 -op pacman-upgrade
 
-# Arch Linux — optional remote AUR installs (NOTE: root-equivalent for <user>;
-# add ONLY on opted-in hosts, same trust tier as arcus exec-system):
-<user> ALL=(root) NOPASSWD: /usr/local/bin/tend exec-system -proto 1 -op pacman-deps -- *
-<user> ALL=(root) NOPASSWD: /usr/local/bin/tend exec-system -proto 1 -op pacman-install-aur -- *
-<user> ALL=(root) NOPASSWD: /usr/local/bin/tend exec-system -proto 1 -op pacman-remove -- *
+# Arch Linux — optional remote AUR installs (root-equivalent for <user>; opted-in hosts only):
+<user> ALL=(root) NOPASSWD: /usr/bin/tend exec-system -proto 1 -op pacman-deps -- *
+<user> ALL=(root) NOPASSWD: /usr/bin/tend exec-system -proto 1 -op pacman-install-aur -- *
+<user> ALL=(root) NOPASSWD: /usr/bin/tend exec-system -proto 1 -op pacman-remove -- *
 
 # Debian 13 / Ubuntu 24.04 / Ubuntu 26.04:
 <user> ALL=(root) NOPASSWD: /usr/local/bin/tend exec-system -proto 1 -op probe
 <user> ALL=(root) NOPASSWD: /usr/local/bin/tend exec-system -proto 1 -op apt-upgrade
 ```
 
-`tend update` self-update is intentionally never listed in `NOPASSWD`.
+`tend update` self-update is never authorized in `NOPASSWD`. Remove any stale second copy if migrating between `/usr/local/bin/tend` and `/usr/bin/tend`.
+
+## Development
+
+```sh
+make run              # run locally as version dev
+make test             # run all tests with -race
+make fmt              # format Go files
+make lint             # run go vet and staticcheck
+make build            # build static bin/tend
+make release-binaries # build linux/amd64 and linux/arm64 + SHA256SUMS in dist/
+make ci               # run fmt-check, lint, test, and build
+make clean            # remove bin/ and dist/
+```
+
+## Contributing
+
+Fork the repository and open a pull request.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
+
+## Author
+
+Chad Humphries | [Website](https://grunclepug.com/) | [GitHub](https://github.com/GrunclePug) | [More projects](https://github.com/GrunclePug?tab=repositories)
