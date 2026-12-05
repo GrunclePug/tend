@@ -703,3 +703,26 @@ func TestCheckRescanFlagAndHumanOutput(t *testing.T) {
 		t.Fatalf("expected 'rebuild check: not applicable' when checks=false, got:\n%s", stdout)
 	}
 }
+
+func TestAppendUserLocalBin(t *testing.T) {
+	home := t.TempDir()
+	localBin := filepath.Join(home, ".local", "bin")
+	// Missing ~/.local/bin leaves PATH unchanged.
+	base := []string{"HOME=" + home, "PATH=/usr/local/bin:/usr/bin"}
+	if got := appendUserLocalBin(base, home); got[1] != "PATH=/usr/local/bin:/usr/bin" {
+		t.Fatalf("missing dir should not alter PATH: %v", got)
+	}
+	if err := os.MkdirAll(localBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Existing ~/.local/bin is appended (never prepended ahead of /usr/bin).
+	got := appendUserLocalBin(base, home)
+	want := "PATH=/usr/local/bin:/usr/bin:" + localBin
+	if got[1] != want {
+		t.Fatalf("PATH = %q, want %q", got[1], want)
+	}
+	// Already-present ~/.local/bin is not duplicated.
+	if dup := appendUserLocalBin(got, home); dup[1] != want {
+		t.Fatalf("duplicate append: got %q, want %q", dup[1], want)
+	}
+}

@@ -153,7 +153,12 @@ commands:
 }
 
 func (r *runner) homeDir() string {
-	if h := r.env.Getenv("HOME"); h != "" {
+	if r.env.Getenv != nil {
+		if h := r.env.Getenv("HOME"); h != "" {
+			return h
+		}
+	}
+	if h := os.Getenv("HOME"); h != "" {
 		return h
 	}
 	h, _ := os.UserHomeDir()
@@ -264,9 +269,7 @@ func (r *runner) runTTY(name string, args []string, extraEnv ...string) error {
 	cmd.Stdin = r.env.Stdin
 	cmd.Stdout = r.env.Stdout
 	cmd.Stderr = r.env.Stderr
-	if len(extraEnv) > 0 {
-		cmd.Env = append(os.Environ(), extraEnv...)
-	}
+	cmd.Env = r.childEnv(extraEnv...)
 	return cmd.Run()
 }
 
@@ -303,9 +306,7 @@ func (r *runner) execCaptured(cmd *exec.Cmd, streamStderr io.Writer, extraEnv ..
 		wd = 5 * time.Second
 	}
 	cmd.WaitDelay = wd
-	if len(extraEnv) > 0 {
-		cmd.Env = append(os.Environ(), extraEnv...)
-	}
+	cmd.Env = r.childEnv(extraEnv...)
 	outBuf := &cappedWriter{max: 4 << 20}
 	errBuf := &cappedWriter{max: 4 << 20, mirror: streamStderr}
 	cmd.Stdout = outBuf
@@ -345,4 +346,51 @@ func (cw *cappedWriter) String() string {
 	cw.mu.Lock()
 	defer cw.mu.Unlock()
 	return cw.buf.String()
+}
+
+// childEnv builds the environment for non-root child processes, appending
+// ~/.local/bin to PATH (when it exists and is missing) so user updaters like
+// codex/claude/aurlock advise behave identically over non-interactive SSH
+// without shadowing system binaries in /usr/bin.
+func (r *runner) childEnv(extraEnv ...string) []string {
+	env := os.Environ()
+	if os.Geteuid() != 0 {
+		env = appendUserLocalBin(env, r.homeDir())
+	}
+	if len(extraEnv) > 0 {
+		env = append(env, extraEnv...)
+	}
+	return env
+}
+
+func appendUserLocalBin(env []string, home string) []string {
+	if home == "" {
+		return env
+	}
+	localBin := filepath.Join(home, ".local", "bin")
+	fi, err := os.Stat(localBin)
+	if err != nil || !fi.IsDir() {
+		return env
+	}
+	cleanLocal := filepath.Clean(localBin)
+	out := make([]string, len(env))
+	copy(out, env)
+	for i, kv := range out {
+		if !strings.HasPrefix(kv, "PATH=") {
+			continue
+		}
+		val := kv[len("PATH="):]
+		for entry := range strings.SplitSeq(val, string(os.PathListSeparator)) {
+			if entry != "" && filepath.Clean(entry) == cleanLocal {
+				return out
+			}
+		}
+		if val == "" {
+			out[i] = "PATH=" + cleanLocal
+		} else {
+			out[i] = "PATH=" + val + string(os.PathListSeparator) + cleanLocal
+		}
+		return out
+	}
+	return append(out, "PATH="+cleanLocal)
 }
