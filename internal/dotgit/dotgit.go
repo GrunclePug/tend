@@ -9,12 +9,14 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 )
 
 var (
@@ -25,15 +27,41 @@ var (
 
 // Repo represents a configured dotfiles git checkout.
 type Repo struct {
-	Root        string
-	GitDir      string
-	Branch      string
-	Upstream    string // e.g. origin/master
-	Remote      string // e.g. origin
-	RemoteRef   string // e.g. master
-	ApprovedRel string // slash-separated repo-relative path to aurlock approved file (empty if none)
-	Host        string
-	NonInteract bool
+	Root           string
+	GitDir         string
+	Branch         string
+	Upstream       string // e.g. origin/master
+	Remote         string // e.g. origin
+	RemoteRef      string // e.g. master
+	ApprovedRel    string // slash-separated repo-relative path to aurlock approved file (empty if none)
+	ArcusConfigRel string // slash-separated repo-relative path to arcus config dir (empty if none)
+	Host           string
+	NonInteract    bool
+}
+
+// Inspection holds read-only dotfiles readiness information for `tend check`.
+type Inspection struct {
+	Tracked    bool
+	Branch     string
+	Commit     string
+	Dirty      bool
+	DirtyFiles []string
+	Blocked    string
+}
+
+func resolveRepoSubpath(root, path string) string {
+	if _, err := os.Lstat(path); err != nil {
+		return ""
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return ""
+	}
+	rel, err := filepath.Rel(root, filepath.Clean(resolved))
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return ""
+	}
+	return filepath.ToSlash(rel)
 }
 
 // Discover opens the git checkout at repoPath and, when resolveAurlockApproved
@@ -74,16 +102,82 @@ func Discover(ctx context.Context, repoPath, home, xdgConfig, host string, resol
 		}
 	}
 
+	arcusRel := resolveRepoSubpath(root, filepath.Join(xdgConfig, "arcus"))
+
 	r := &Repo{
-		Root:        root,
-		ApprovedRel: approvedRel,
-		Host:        host,
-		NonInteract: nonInteract,
+		Root:           root,
+		ApprovedRel:    approvedRel,
+		ArcusConfigRel: arcusRel,
+		Host:           host,
+		NonInteract:    nonInteract,
 	}
 	if err := r.Preflight(ctx); err != nil {
 		return nil, err
 	}
 	return r, nil
+}
+
+// Inspect performs a read-only readiness check on the dotfiles repository
+// without modifying the git index or running hooks.
+func Inspect(ctx context.Context, repoPath, home, xdgConfig string, resolveAurlockApproved, nonInteract bool) Inspection {
+	if strings.TrimSpace(repoPath) == "" {
+		return Inspection{}
+	}
+	if xdgConfig == "" {
+		xdgConfig = filepath.Join(home, ".config")
+	}
+	out, err := runGit(ctx, repoPath, nonInteract, "--no-optional-locks", "rev-parse", "--show-toplevel")
+	if err != nil {
+		return Inspection{Blocked: fmt.Sprintf("cannot locate dotfiles git repo at %s", repoPath)}
+	}
+	root := strings.TrimSpace(string(out))
+	if rootReal, err := filepath.EvalSymlinks(root); err == nil {
+		root = rootReal
+	}
+	var approvedRel string
+	if resolveAurlockApproved {
+		if rel := resolveRepoSubpath(root, filepath.Join(xdgConfig, "aurlock", "approved")); rel != "" {
+			if _, trackErr := runGit(ctx, root, nonInteract, "--no-optional-locks", "ls-files", "--error-unmatch", "--", ":(literal)"+rel); trackErr == nil {
+				approvedRel = rel
+			}
+		}
+	}
+	r := &Repo{
+		Root:           root,
+		ApprovedRel:    approvedRel,
+		ArcusConfigRel: resolveRepoSubpath(root, filepath.Join(xdgConfig, "arcus")),
+		NonInteract:    nonInteract,
+	}
+	ins := Inspection{Tracked: true}
+	if headOut, herr := runGit(ctx, root, nonInteract, "--no-optional-locks", "rev-parse", "-q", "--verify", "HEAD"); herr == nil {
+		ins.Commit = strings.TrimSpace(string(headOut))
+	}
+	if brOut, berr := runGit(ctx, root, nonInteract, "--no-optional-locks", "symbolic-ref", "--short", "-q", "HEAD"); berr == nil {
+		ins.Branch = strings.TrimSpace(string(brOut))
+	} else {
+		ins.Blocked = "dotfiles repo is not on a branch"
+	}
+	if gdOut, gerr := runGit(ctx, root, nonInteract, "--no-optional-locks", "rev-parse", "--absolute-git-dir"); gerr == nil {
+		gd := strings.TrimSpace(string(gdOut))
+		for _, f := range []string{"rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD"} {
+			if _, serr := os.Stat(filepath.Join(gd, f)); serr == nil {
+				ins.Blocked = fmt.Sprintf("git operation in progress (%s)", f)
+				break
+			}
+		}
+	}
+	dirtyFiles, derr := r.dirtyFiles(ctx, true)
+	if derr != nil && ins.Blocked == "" {
+		ins.Blocked = derr.Error()
+	}
+	if len(dirtyFiles) > 0 {
+		ins.Dirty = true
+		if len(dirtyFiles) > 25 {
+			dirtyFiles = dirtyFiles[:25]
+		}
+		ins.DirtyFiles = dirtyFiles
+	}
+	return ins
 }
 
 // HasTrackedApprovals reports whether this dotfiles checkout tracks aurlock's
@@ -143,39 +237,9 @@ func (r *Repo) Preflight(ctx context.Context) error {
 }
 
 func (r *Repo) checkTrackedCleanExceptApproved(ctx context.Context) error {
-	stOut, err := r.git(ctx, "status", "--porcelain=v1", "-z", "--untracked-files=no")
+	other, err := r.dirtyFiles(ctx, false)
 	if err != nil {
 		return err
-	}
-	var other []string
-	entries := strings.Split(string(stOut), "\x00")
-	for i := 0; i < len(entries); i++ {
-		entry := entries[i]
-		if entry == "" {
-			continue
-		}
-		if len(entry) < 4 {
-			other = append(other, entry)
-			continue
-		}
-		xy := entry[:2]
-		path := entry[3:]
-		// Renames/copies emit an extra NUL-terminated old path right after.
-		if xy[0] == 'R' || xy[0] == 'C' || xy[1] == 'R' || xy[1] == 'C' {
-			other = append(other, path)
-			if i+1 < len(entries) {
-				i++
-			}
-			continue
-		}
-		// Reject typechanges (e.g. regular file -> symlink) even on approvals.
-		if xy[0] == 'T' || xy[1] == 'T' {
-			other = append(other, path+" (typechange)")
-			continue
-		}
-		if r.ApprovedRel == "" || path != r.ApprovedRel {
-			other = append(other, path)
-		}
 	}
 	if len(other) > 0 {
 		if r.ApprovedRel != "" {
@@ -184,6 +248,77 @@ func (r *Repo) checkTrackedCleanExceptApproved(ctx context.Context) error {
 		return fmt.Errorf("%w: uncommitted tracked changes: %s", ErrDotBlocked, strings.Join(other, ", "))
 	}
 	return nil
+}
+
+// dirtyFiles returns dirty tracked files (excluding ApprovedRel) plus untracked
+// files inside ArcusConfigRel (which arcus reads live).
+func (r *Repo) dirtyFiles(ctx context.Context, noOptionalLocks bool) ([]string, error) {
+	gitArgs := func(args ...string) ([]byte, error) {
+		if noOptionalLocks {
+			args = append([]string{"--no-optional-locks"}, args...)
+		}
+		return r.git(ctx, args...)
+	}
+	stOut, err := gitArgs("status", "--porcelain=v1", "-z", "--untracked-files=no")
+	if err != nil {
+		return nil, err
+	}
+	var other []string
+	seen := map[string]bool{}
+	add := func(s string) {
+		if !seen[s] {
+			seen[s] = true
+			other = append(other, s)
+		}
+	}
+	entries := strings.Split(string(stOut), "\x00")
+	for i := 0; i < len(entries); i++ {
+		entry := entries[i]
+		if entry == "" {
+			continue
+		}
+		if len(entry) < 4 {
+			add(entry)
+			continue
+		}
+		xy := entry[:2]
+		path := entry[3:]
+		// Renames/copies emit an extra NUL-terminated old path right after.
+		if xy[0] == 'R' || xy[0] == 'C' || xy[1] == 'R' || xy[1] == 'C' {
+			add(strings.TrimSpace(xy) + " " + path)
+			if i+1 < len(entries) {
+				i++
+			}
+			continue
+		}
+		// Reject typechanges (e.g. regular file -> symlink) even on approvals.
+		if xy[0] == 'T' || xy[1] == 'T' {
+			add(path + " (typechange)")
+			continue
+		}
+		if r.ApprovedRel == "" || path != r.ApprovedRel {
+			add(strings.TrimSpace(xy) + " " + path)
+		}
+	}
+	// Untracked files inside the arcus config subtree would be read live by
+	// arcus and violate the pinned commit SHA.
+	if r.ArcusConfigRel != "" {
+		unOut, uerr := gitArgs("ls-files", "--others", "--exclude-standard", "-z", "--", ":(literal)"+r.ArcusConfigRel)
+		if uerr != nil {
+			// Fall back without :(literal) if pathspec is a directory.
+			unOut, uerr = gitArgs("ls-files", "--others", "--exclude-standard", "-z", "--", r.ArcusConfigRel)
+		}
+		if uerr != nil {
+			return nil, uerr
+		}
+		for _, p := range strings.Split(string(unOut), "\x00") {
+			if p == "" {
+				continue
+			}
+			add("?? " + p)
+		}
+	}
+	return other, nil
 }
 
 func (r *Repo) verifyApprovedRegularFile() error {
@@ -392,8 +527,9 @@ func (r *Repo) replayApprovedOnto(ctx context.Context, localHead, targetSHA stri
 
 // PushResult describes dot-push outcome.
 type PushResult struct {
-	Status  string // none, committed, pushed, push_skipped, push_failed
-	Message string
+	Status    string // none, committed, pushed, push_skipped, push_failed
+	Message   string
+	PushedSHA string
 }
 
 // PushApprovals commits the tracked approvals file (if dirty) and pushes ONLY
@@ -442,41 +578,70 @@ func (r *Repo) PushApprovals(ctx context.Context, autoApproved bool) PushResult 
 	if _, ffErr := r.git(ctx, "merge-base", "--is-ancestor", oldUpstreamSHA, headSHA); ffErr == nil {
 		_, pushErr = r.git(ctx, "push", "-q", "--no-follow-tags", "--force-with-lease="+dstRef+":"+oldUpstreamSHA, r.Remote, headSHA+":"+dstRef)
 		if pushErr == nil {
-			return PushResult{Status: "pushed", Message: "pushed approvals"}
+			return PushResult{Status: "pushed", Message: "pushed approvals", PushedSHA: headSHA}
 		}
 	} else {
 		pushErr = fmt.Errorf("non-fast-forward: local branch diverged from %s", oldUpstreamSHA[:min(7, len(oldUpstreamSHA))])
 	}
 
-	errStr := pushErr.Error()
-	if strings.Contains(errStr, "non-fast-forward") || strings.Contains(errStr, "fetch first") || strings.Contains(errStr, "stale info") || strings.Contains(errStr, "rejected") {
-		if _, ferr := r.git(ctx, "fetch", "-q", r.Remote); ferr == nil {
-			remSHA, rerr := r.revParse(ctx, r.Upstream)
-			curHead, herr := r.Head(ctx)
-			if rerr == nil && herr == nil && curHead == headSHA {
-				if _, ancErr := r.git(ctx, "merge-base", "--is-ancestor", oldUpstreamSHA, remSHA); ancErr == nil {
-					remRange := oldUpstreamSHA + ".." + remSHA
-					locRange := remSHA + ".." + curHead
-					remMerge, merr := r.rangeHasMerge(ctx, remRange)
-					remOnlyAp, aerr := r.rangeTouchesOnlyApproved(ctx, remRange)
-					locMerge, lmerr := r.rangeHasMerge(ctx, locRange)
-					locOnlyAp, laerr := r.rangeTouchesOnlyApproved(ctx, locRange)
-					if merr == nil && aerr == nil && !remMerge && remOnlyAp &&
-						lmerr == nil && laerr == nil && !locMerge && locOnlyAp {
-						if newHead, serr := r.replayApprovedOnto(ctx, curHead, remSHA); serr == nil {
-							retryRange := remSHA + ".." + newHead
-							_, ff2 := r.git(ctx, "merge-base", "--is-ancestor", remSHA, newHead)
-							rMerge2, m2 := r.rangeHasMerge(ctx, retryRange)
-							rOnly2, a2 := r.rangeTouchesOnlyApproved(ctx, retryRange)
-							if ff2 == nil && m2 == nil && a2 == nil && !rMerge2 && rOnly2 {
-								if _, perr2 := r.git(ctx, "push", "-q", "--no-follow-tags", "--force-with-lease="+dstRef+":"+remSHA, r.Remote, newHead+":"+dstRef); perr2 == nil {
-									return PushResult{Status: "pushed", Message: "pushed approvals (merged remote approvals)"}
-								}
-							}
-						}
-					}
-				}
+	const maxPushRetries = 5
+	curBase := oldUpstreamSHA
+	curTip := headSHA
+retryLoop:
+	for attempt := 0; attempt < maxPushRetries; attempt++ {
+		errStr := pushErr.Error()
+		if !strings.Contains(errStr, "non-fast-forward") && !strings.Contains(errStr, "fetch first") && !strings.Contains(errStr, "stale info") && !strings.Contains(errStr, "rejected") {
+			break
+		}
+		if attempt > 0 {
+			wait := time.Duration(120*(attempt)+rand.IntN(120)) * time.Millisecond
+			select {
+			case <-ctx.Done():
+				pushErr = ctx.Err()
+				break retryLoop
+			case <-time.After(wait):
 			}
+		}
+		if _, ferr := r.git(ctx, "fetch", "-q", r.Remote); ferr != nil {
+			pushErr = ferr
+			break
+		}
+		remSHA, rerr := r.revParse(ctx, r.Upstream)
+		liveHead, herr := r.Head(ctx)
+		if rerr != nil || herr != nil || liveHead != curTip {
+			break
+		}
+		if _, ancErr := r.git(ctx, "merge-base", "--is-ancestor", curBase, remSHA); ancErr != nil {
+			break
+		}
+		remRange := curBase + ".." + remSHA
+		locRange := remSHA + ".." + liveHead
+		remMerge, merr := r.rangeHasMerge(ctx, remRange)
+		remOnlyAp, aerr := r.rangeTouchesOnlyApproved(ctx, remRange)
+		locMerge, lmerr := r.rangeHasMerge(ctx, locRange)
+		locOnlyAp, laerr := r.rangeTouchesOnlyApproved(ctx, locRange)
+		if merr != nil || aerr != nil || remMerge || !remOnlyAp ||
+			lmerr != nil || laerr != nil || locMerge || !locOnlyAp {
+			break
+		}
+		newHead, serr := r.replayApprovedOnto(ctx, liveHead, remSHA)
+		if serr != nil {
+			pushErr = serr
+			break
+		}
+		retryRange := remSHA + ".." + newHead
+		_, ff2 := r.git(ctx, "merge-base", "--is-ancestor", remSHA, newHead)
+		rMerge2, m2 := r.rangeHasMerge(ctx, retryRange)
+		rOnly2, a2 := r.rangeTouchesOnlyApproved(ctx, retryRange)
+		if ff2 != nil || m2 != nil || a2 != nil || rMerge2 || !rOnly2 {
+			break
+		}
+		curBase = remSHA
+		curTip = newHead
+		if _, perr2 := r.git(ctx, "push", "-q", "--no-follow-tags", "--force-with-lease="+dstRef+":"+remSHA, r.Remote, newHead+":"+dstRef); perr2 == nil {
+			return PushResult{Status: "pushed", Message: "pushed approvals (merged remote approvals)", PushedSHA: newHead}
+		} else {
+			pushErr = perr2
 		}
 	}
 	if committed {

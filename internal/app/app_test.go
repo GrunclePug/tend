@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -724,5 +725,88 @@ func TestAppendUserLocalBin(t *testing.T) {
 	// Already-present ~/.local/bin is not duplicated.
 	if dup := appendUserLocalBin(got, home); dup[1] != want {
 		t.Fatalf("duplicate append: got %q, want %q", dup[1], want)
+	}
+}
+
+func TestRunApplySafeArcusAndStageCheckpoints(t *testing.T) {
+	f := newFakeFixture(t, "pacman", true)
+	arcusArgsFile := filepath.Join(t.TempDir(), "arcus-args")
+	arcusModeFile := filepath.Join(t.TempDir(), "arcus-mode")
+	_ = os.WriteFile(arcusModeFile, []byte("ok"), 0o644)
+
+	f.writeBin("arcus", fmt.Sprintf(`echo "$@" >> %q
+if [ "$1" = "apply" ] && [ "$2" = "-n" ] && [ "$3" = "-json" ]; then
+  printf '{"plan_hash":"%s","requires_interactive":false,"steps":[{"stage":8,"stage_name":"system setup","description":"update foo"}]}'
+  exit 0
+fi
+if [ "$1" = "apply" ] && [ "$2" = "-non-interactive" ] && [ "$3" = "-safe-dot-rev" ]; then
+  read mode < %q
+  if [ "$mode" = "needs_review" ]; then
+    echo "needs review (plan_hash=%s): removes packages (foo)" >&2
+    exit 1
+  fi
+  exit 0
+fi
+exit 0`, arcusArgsFile, strings.Repeat("a", 64), arcusModeFile, strings.Repeat("b", 64)))
+
+	code, stdout, stderr := f.run("run", "--non-interactive", "--json", "--run-id", "safe-run-1", "--dot-rev", f.headSHA, "--apply-safe-arcus")
+	if code != 0 {
+		t.Fatalf("tend run --apply-safe-arcus failed: code=%d stderr=%s stdout=%s", code, stderr, stdout)
+	}
+	var rep report.RunReport
+	if err := json.Unmarshal([]byte(stdout), &rep); err != nil {
+		t.Fatalf("unmarshal run report: %v", err)
+	}
+	var foundArcus bool
+	for _, st := range rep.Stages {
+		if st.Stage == "arcus" && st.Outcome == report.OutcomeOK {
+			foundArcus = true
+		}
+	}
+	if !foundArcus {
+		t.Fatalf("expected arcus stage OK, got %+v", rep.Stages)
+	}
+	argsRaw, _ := os.ReadFile(arcusArgsFile)
+	if !strings.Contains(string(argsRaw), "apply -non-interactive -safe-dot-rev "+f.headSHA) {
+		t.Fatalf("expected -safe-dot-rev %s in arcus args, got:\n%s", f.headSHA, string(argsRaw))
+	}
+	// Verify per-stage run state persisted on disk.
+	saved, err := report.ReadRunState(filepath.Join(f.homeDir, ".local", "state", "tend"), "safe-run-1", false)
+	if err != nil || saved == nil || len(saved.Stages) < 3 {
+		t.Fatalf("expected persisted run state with stages, got %+v err=%v", saved, err)
+	}
+
+	// Refusal maps cleanly to needs_review.
+	_ = os.WriteFile(arcusModeFile, []byte("needs_review"), 0o644)
+	code, stdout, stderr = f.run("run", "--non-interactive", "--json", "--run-id", "safe-run-2", "--dot-rev", f.headSHA, "--apply-safe-arcus")
+	if code != 0 {
+		t.Fatalf("tend run needs_review should complete cleanly, got code=%d stderr=%s", code, stderr)
+	}
+	rep = report.RunReport{}
+	if err := json.Unmarshal([]byte(stdout), &rep); err != nil {
+		t.Fatalf("unmarshal run report 2: %v", err)
+	}
+	var foundNR bool
+	for _, st := range rep.Stages {
+		if st.Stage == "arcus" && st.Outcome == report.OutcomeNeedsReview && strings.Contains(st.Summary, "removes packages") {
+			foundNR = true
+		}
+	}
+	if !foundNR {
+		t.Fatalf("expected arcus needs_review stage, got %+v", rep.Stages)
+	}
+
+	// Verify tend check --json reports canonical dirty_files.
+	_ = os.WriteFile(filepath.Join(f.dotDir, "README.md"), []byte("dirty\n"), 0o644)
+	code, stdout, stderr = f.run("check", "--json")
+	if code != 0 {
+		t.Fatalf("tend check --json: code=%d stderr=%s", code, stderr)
+	}
+	var chk report.CheckReport
+	if err := json.Unmarshal([]byte(stdout), &chk); err != nil {
+		t.Fatalf("unmarshal check report: %v", err)
+	}
+	if chk.Dot == nil || !chk.Dot.Dirty || len(chk.Dot.DirtyFiles) != 1 || !strings.Contains(chk.Dot.DirtyFiles[0], "README.md") {
+		t.Fatalf("expected dirty README.md in check report Dot, got %+v", chk.Dot)
 	}
 }

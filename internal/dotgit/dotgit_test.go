@@ -3,6 +3,7 @@ package dotgit
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -226,5 +227,102 @@ func TestDotGitPullPinnedAndPushGuards(t *testing.T) {
 	}
 	if res := pullOnly.PushApprovals(ctx, false); res.Status != "none" {
 		t.Fatalf("pull-only PushApprovals = %+v, want none", res)
+	}
+}
+
+func TestInspectArcusUntrackedAndConcurrentPushRetries(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	remote := filepath.Join(tmp, "remote.git")
+	gitRun(t, tmp, "init", "--bare", "-b", "master", remote)
+
+	seed := filepath.Join(tmp, "seed")
+	gitRun(t, tmp, "clone", remote, seed)
+	gitRun(t, seed, "config", "user.name", "Tester")
+	gitRun(t, seed, "config", "user.email", "t@example.com")
+	apRel := filepath.Join("config", "arcus", "modules", "aurlock", "home", ".config", "aurlock", "approved")
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(seed, apRel)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(seed, apRel), []byte("base 1111111111111111111111111111111111111111 1.0-1 a 2026-01-01 offline\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, seed, "add", ".")
+	gitRun(t, seed, "commit", "-m", "init")
+	gitRun(t, seed, "push", "-u", "origin", "master")
+
+	// Set up 4 parallel host clones.
+	type hostClone struct {
+		dir  string
+		home string
+		repo *Repo
+	}
+	clones := make([]hostClone, 4)
+	for i := range clones {
+		dir := filepath.Join(tmp, fmt.Sprintf("clone-%d", i))
+		home := filepath.Join(tmp, fmt.Sprintf("home-%d", i))
+		gitRun(t, tmp, "clone", remote, dir)
+		gitRun(t, dir, "config", "user.name", fmt.Sprintf("Host%d", i))
+		gitRun(t, dir, "config", "user.email", fmt.Sprintf("h%d@example.com", i))
+		_ = os.MkdirAll(filepath.Join(home, ".config", "aurlock"), 0o755)
+		_ = os.Symlink(filepath.Join(dir, apRel), filepath.Join(home, ".config", "aurlock", "approved"))
+		_ = os.Symlink(filepath.Join(dir, "config", "arcus"), filepath.Join(home, ".config", "arcus"))
+		r, err := Discover(ctx, dir, home, filepath.Join(home, ".config"), fmt.Sprintf("host-%d", i), true, true)
+		if err != nil {
+			t.Fatalf("Discover clone %d: %v", i, err)
+		}
+		clones[i] = hostClone{dir: dir, home: home, repo: r}
+	}
+
+	// 1. Inspect ignores unrelated scratch file, flags untracked file inside config/arcus/.
+	scratch := filepath.Join(clones[0].dir, "notes.tmp")
+	_ = os.WriteFile(scratch, []byte("scratch\n"), 0o644)
+	ins := Inspect(ctx, clones[0].dir, clones[0].home, filepath.Join(clones[0].home, ".config"), true, true)
+	if !ins.Tracked || ins.Dirty {
+		t.Fatalf("unrelated scratch file should not mark dirty: %+v", ins)
+	}
+	untrackedArcus := filepath.Join(clones[0].dir, "config", "arcus", "stray.toml")
+	_ = os.WriteFile(untrackedArcus, []byte("x\n"), 0o644)
+	ins = Inspect(ctx, clones[0].dir, clones[0].home, filepath.Join(clones[0].home, ".config"), true, true)
+	if !ins.Dirty || len(ins.DirtyFiles) != 1 || !strings.Contains(ins.DirtyFiles[0], "config/arcus/stray.toml") {
+		t.Fatalf("expected untracked config/arcus file in DirtyFiles, got %+v", ins)
+	}
+	_ = os.Remove(untrackedArcus)
+	_ = os.Remove(scratch)
+
+	// 2. Four hosts append distinct clean approvals and push concurrently via CAS retries.
+	errs := make(chan error, len(clones))
+	for i, c := range clones {
+		apFile := filepath.Join(c.dir, apRel)
+		sha := strings.Repeat(fmt.Sprintf("%x", i+2), 40)
+		line := fmt.Sprintf("pkg%d %s 1.%d-1 m%d 2026-02-01 offline\n", i, sha, i, i)
+		cur, _ := os.ReadFile(apFile)
+		_ = os.WriteFile(apFile, append(cur, []byte(line)...), 0o644)
+		go func(idx int, r *Repo) {
+			res := r.PushApprovals(ctx, true)
+			if res.Status != "pushed" || len(res.PushedSHA) != 40 {
+				errs <- fmt.Errorf("host %d push failed: %+v", idx, res)
+				return
+			}
+			errs <- nil
+		}(i, c.repo)
+	}
+	for range clones {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Verify all 4 entries merged cleanly on remote master.
+	gitRun(t, seed, "pull", "--ff-only")
+	merged, err := os.ReadFile(filepath.Join(seed, apRel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range clones {
+		want := fmt.Sprintf("pkg%d ", i)
+		if !strings.Contains(string(merged), want) {
+			t.Fatalf("merged approvals missing %q:\n%s", want, string(merged))
+		}
 	}
 }

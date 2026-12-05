@@ -103,8 +103,19 @@ type Advisories struct {
 }
 
 type ApprovalSync struct {
-	Status  string `json:"status"` // none, committed, pushed, push_skipped, push_failed
-	Message string `json:"message,omitempty"`
+	Status    string `json:"status"` // none, committed, pushed, push_skipped, push_failed
+	Message   string `json:"message,omitempty"`
+	PushedSHA string `json:"pushed_sha,omitempty"`
+}
+
+// DotStatus reports canonical dotfiles repository readiness from tend check.
+type DotStatus struct {
+	Tracked    bool     `json:"tracked"`
+	Branch     string   `json:"branch,omitempty"`
+	Commit     string   `json:"commit,omitempty"`
+	Dirty      bool     `json:"dirty"`
+	DirtyFiles []string `json:"dirty_files,omitempty"`
+	Blocked    string   `json:"blocked,omitempty"`
 }
 
 type RunReport struct {
@@ -139,6 +150,7 @@ type CheckReport struct {
 	AURError        string          `json:"aur_error,omitempty"`
 	Steps           []string        `json:"steps,omitempty"`
 	Advisories      Advisories      `json:"advisories"`
+	Dot             *DotStatus      `json:"dot,omitempty"`
 	LockHeld        bool            `json:"lock_held"`
 	RunState        *RunReport      `json:"run_state,omitempty"`
 }

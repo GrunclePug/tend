@@ -34,6 +34,7 @@ type runOpts struct {
 	planHash       string
 	runID          string
 	approveClean   bool
+	applySafeArcus bool
 	jsonOut        bool
 	nonInteractive bool
 }
@@ -81,6 +82,7 @@ func (r *runner) runCmd(ctx context.Context, args []string) int {
 	fs.StringVar(&opts.planHash, "plan-hash", "", "")
 	fs.StringVar(&opts.runID, "run-id", "", "")
 	fs.BoolVar(&opts.approveClean, "approve-clean", false, "")
+	fs.BoolVar(&opts.applySafeArcus, "apply-safe-arcus", false, "")
 	fs.BoolVar(&opts.jsonOut, "json", false, "")
 	fs.BoolVar(&opts.nonInteractive, "non-interactive", false, "")
 	if err := fs.Parse(args); err != nil {
@@ -135,6 +137,17 @@ func (r *runner) runCmd(ctx context.Context, args []string) int {
 			return r.emitRunError(opts.jsonOut, errors.New("--approve-clean requires aur = \"aurlock\" in config.toml"))
 		}
 	}
+	if opts.applySafeArcus {
+		if !explicitNonInteractive {
+			return r.emitRunError(opts.jsonOut, errors.New("--apply-safe-arcus requires --non-interactive"))
+		}
+		if !cfg.Arcus {
+			return r.emitRunError(opts.jsonOut, errors.New("--apply-safe-arcus requires arcus = true in config.toml"))
+		}
+		if opts.planHash != "" {
+			return r.emitRunError(opts.jsonOut, errors.New("--apply-safe-arcus cannot be combined with --plan-hash"))
+		}
+	}
 	if opts.runID == "" {
 		opts.runID = genRunID(r.env.Now())
 	} else if !report.ValidRunID(opts.runID) {
@@ -177,6 +190,10 @@ func (r *runner) runCmd(ctx context.Context, args []string) int {
 	}()
 
 	_ = report.WriteRunState(r.tendStateDir(), rep)
+	recordStage := func(st report.StageResult) {
+		rep.Stages = append(rep.Stages, st)
+		_ = report.WriteRunState(r.tendStateDir(), rep)
+	}
 
 	var repo *dotgit.Repo
 	needDot := cfg.Dotfiles != "" && (opts.stageEnabled("dot-pull") || opts.stageEnabled("dot-push"))
@@ -236,7 +253,7 @@ func (r *runner) runCmd(ctx context.Context, args []string) int {
 	if repo != nil {
 		preSummary += " dotfiles=" + repo.Branch
 	}
-	rep.Stages = append(rep.Stages, report.StageResult{
+	recordStage(report.StageResult{
 		Stage:      "preflight",
 		Outcome:    report.OutcomeOK,
 		Summary:    preSummary,
@@ -249,18 +266,18 @@ func (r *runner) runCmd(ctx context.Context, args []string) int {
 	interrupted := false
 	if cfg.Dotfiles != "" {
 		if r.stopRequested() && opts.stageEnabled("dot-pull") {
-			rep.Stages = append(rep.Stages, report.StageResult{Stage: "dot-pull", Outcome: report.OutcomeSkipped, Summary: "interrupted"})
+			recordStage(report.StageResult{Stage: "dot-pull", Outcome: report.OutcomeSkipped, Summary: "interrupted"})
 			aborted = true
 			interrupted = true
 		} else if opts.stageEnabled("dot-pull") {
 			st := r.runDotPullStage(ctx, opts, cfg, repo)
-			rep.Stages = append(rep.Stages, st)
+			recordStage(st)
 			if st.Outcome == report.OutcomeFailed || st.Outcome == report.OutcomeBlocked {
 				aborted = true
 				dotPullFailed = true
 			}
 		} else {
-			rep.Stages = append(rep.Stages, report.StageResult{Stage: "dot-pull", Outcome: report.OutcomeSkipped})
+			recordStage(report.StageResult{Stage: "dot-pull", Outcome: report.OutcomeSkipped})
 		}
 	}
 
@@ -269,12 +286,12 @@ func (r *runner) runCmd(ctx context.Context, args []string) int {
 	partialUpgradeBlocked := false
 	if !aborted && cfg.Packages {
 		if r.stopRequested() && opts.stageEnabled("packages") {
-			rep.Stages = append(rep.Stages, report.StageResult{Stage: "packages", Outcome: report.OutcomeSkipped, Summary: "interrupted"})
+			recordStage(report.StageResult{Stage: "packages", Outcome: report.OutcomeSkipped, Summary: "interrupted"})
 			aborted = true
 			interrupted = true
 		} else if opts.stageEnabled("packages") {
 			st := r.runPackagesStage(ctx, opts, backend, proxmox, tendBin, binErr)
-			rep.Stages = append(rep.Stages, st)
+			recordStage(st)
 			switch st.Outcome {
 			case report.OutcomeOK, report.OutcomeUpToDate:
 				packagesRan = true
@@ -282,7 +299,7 @@ func (r *runner) runCmd(ctx context.Context, args []string) int {
 				packagesFailed = true
 			}
 		} else {
-			rep.Stages = append(rep.Stages, report.StageResult{Stage: "packages", Outcome: report.OutcomeSkipped, Summary: "skipped by flag"})
+			recordStage(report.StageResult{Stage: "packages", Outcome: report.OutcomeSkipped, Summary: "skipped by flag"})
 			if backend == osbackend.BackendPacman && (cfg.Arcus || cfg.AUR != "") {
 				if hasUp, qerr := osbackend.PacmanQuHasUpdates(ctx); qerr != nil || hasUp {
 					partialUpgradeBlocked = true
@@ -309,7 +326,7 @@ func (r *runner) runCmd(ctx context.Context, args []string) int {
 		}
 	} else if !aborted && packagesFailed {
 		for _, s := range pkgSteps {
-			rep.Stages = append(rep.Stages, report.StageResult{Stage: s.Name, Outcome: report.OutcomeSkipped, Summary: "skipped after packages failure"})
+			recordStage(report.StageResult{Stage: s.Name, Outcome: report.OutcomeSkipped, Summary: "skipped after packages failure"})
 		}
 	}
 
@@ -317,20 +334,20 @@ func (r *runner) runCmd(ctx context.Context, args []string) int {
 	arcusFailed := false
 	if !aborted && !packagesFailed && !requiredStepFailed && cfg.Arcus {
 		if r.stopRequested() && opts.stageEnabled("arcus") {
-			rep.Stages = append(rep.Stages, report.StageResult{Stage: "arcus", Outcome: report.OutcomeSkipped, Summary: "interrupted"})
+			recordStage(report.StageResult{Stage: "arcus", Outcome: report.OutcomeSkipped, Summary: "interrupted"})
 			aborted = true
 			interrupted = true
 		} else if opts.stageEnabled("arcus") {
-			st := r.runArcusStage(ctx, opts, packagesRan, partialUpgradeBlocked)
-			rep.Stages = append(rep.Stages, st)
+			st := r.runArcusStage(ctx, opts, repo, packagesRan, partialUpgradeBlocked)
+			recordStage(st)
 			if st.Outcome == report.OutcomeFailed {
 				arcusFailed = true
 			}
 		} else {
-			rep.Stages = append(rep.Stages, report.StageResult{Stage: "arcus", Outcome: report.OutcomeSkipped})
+			recordStage(report.StageResult{Stage: "arcus", Outcome: report.OutcomeSkipped})
 		}
 	} else if !aborted && (packagesFailed || requiredStepFailed) && cfg.Arcus {
-		rep.Stages = append(rep.Stages, report.StageResult{Stage: "arcus", Outcome: report.OutcomeSkipped, Summary: "skipped after earlier failure"})
+		recordStage(report.StageResult{Stage: "arcus", Outcome: report.OutcomeSkipped, Summary: "skipped after earlier failure"})
 	}
 
 	// Built-in AUR stage (opt-in via aur = "aurlock" | "yay" | "paru"; Arch only).
@@ -338,21 +355,21 @@ func (r *runner) runCmd(ctx context.Context, args []string) int {
 	aurFailed := false
 	if !aborted && !packagesFailed && !requiredStepFailed && !arcusFailed && cfg.AUR != "" {
 		if r.stopRequested() && opts.stageEnabled("aur") {
-			rep.Stages = append(rep.Stages, report.StageResult{Stage: "aur", Outcome: report.OutcomeSkipped, Summary: "interrupted"})
+			recordStage(report.StageResult{Stage: "aur", Outcome: report.OutcomeSkipped, Summary: "interrupted"})
 			aborted = true
 			interrupted = true
 		} else if opts.stageEnabled("aur") {
 			st, autoAp := r.runAURStage(ctx, opts, cfg, backend, partialUpgradeBlocked, tendBin, binErr, &rep)
 			didAutoApprove = autoAp
-			rep.Stages = append(rep.Stages, st)
+			recordStage(st)
 			if st.Outcome == report.OutcomeFailed {
 				aurFailed = true
 			}
 		} else {
-			rep.Stages = append(rep.Stages, report.StageResult{Stage: "aur", Outcome: report.OutcomeSkipped})
+			recordStage(report.StageResult{Stage: "aur", Outcome: report.OutcomeSkipped})
 		}
 	} else if !aborted && (packagesFailed || requiredStepFailed || arcusFailed) && cfg.AUR != "" {
-		rep.Stages = append(rep.Stages, report.StageResult{Stage: "aur", Outcome: report.OutcomeSkipped, Summary: "skipped after earlier failure"})
+		recordStage(report.StageResult{Stage: "aur", Outcome: report.OutcomeSkipped, Summary: "skipped after earlier failure"})
 	}
 
 	// User [[step]] entries anchored after "aur".
@@ -365,7 +382,7 @@ func (r *runner) runCmd(ctx context.Context, args []string) int {
 		}
 	} else if !aborted && (packagesFailed || requiredStepFailed || arcusFailed || aurFailed) {
 		for _, s := range aurSteps {
-			rep.Stages = append(rep.Stages, report.StageResult{Stage: s.Name, Outcome: report.OutcomeSkipped, Summary: "skipped after earlier failure"})
+			recordStage(report.StageResult{Stage: s.Name, Outcome: report.OutcomeSkipped, Summary: "skipped after earlier failure"})
 		}
 	}
 
@@ -375,9 +392,9 @@ func (r *runner) runCmd(ctx context.Context, args []string) int {
 	if !dotPullFailed && repo != nil && repo.HasTrackedApprovals() {
 		if opts.stageEnabled("dot-push") {
 			st := r.runDotPushStage(ctx, cfg, repo, didAutoApprove, &rep)
-			rep.Stages = append(rep.Stages, st)
+			recordStage(st)
 		} else {
-			rep.Stages = append(rep.Stages, report.StageResult{Stage: "dot-push", Outcome: report.OutcomeSkipped})
+			recordStage(report.StageResult{Stage: "dot-push", Outcome: report.OutcomeSkipped})
 		}
 	}
 
@@ -426,6 +443,7 @@ func (r *runner) runUserSteps(ctx context.Context, opts runOpts, steps []config.
 		}
 		st := r.runSingleStep(ctx, opts, step)
 		rep.Stages = append(rep.Stages, st)
+		_ = report.WriteRunState(r.tendStateDir(), *rep)
 		if st.Outcome == report.OutcomeFailed && step.Required {
 			for _, rem := range steps[i+1:] {
 				rep.Stages = append(rep.Stages, report.StageResult{
@@ -787,7 +805,7 @@ type arcusPreviewOut struct {
 	} `json:"steps"`
 }
 
-func (r *runner) runArcusStage(ctx context.Context, opts runOpts, packagesRan, partialUpgradeBlocked bool) report.StageResult {
+func (r *runner) runArcusStage(ctx context.Context, opts runOpts, repo *dotgit.Repo, packagesRan, partialUpgradeBlocked bool) report.StageResult {
 	start := r.env.Now()
 	if _, err := exec.LookPath("arcus"); err != nil {
 		return report.StageResult{Stage: "arcus", Outcome: report.OutcomeSkipped, Summary: "arcus not installed"}
@@ -852,6 +870,65 @@ func (r *runner) runArcusStage(ctx context.Context, opts runOpts, packagesRan, p
 			Stage:      "arcus",
 			Outcome:    report.OutcomeUpToDate,
 			Summary:    "no pending arcus steps",
+			DurationMS: r.env.Now().Sub(start).Milliseconds(),
+		}
+	}
+	if opts.applySafeArcus {
+		if !packagesRan || partialUpgradeBlocked {
+			return report.StageResult{
+				Stage:      "arcus",
+				Outcome:    report.OutcomeNeedsReview,
+				Summary:    fmt.Sprintf("%d pending arcus step(s) (official packages did not run)", len(prev.Steps)),
+				DurationMS: r.env.Now().Sub(start).Milliseconds(),
+			}
+		}
+		if prev.RequiresInteractive {
+			return report.StageResult{
+				Stage:      "arcus",
+				Outcome:    report.OutcomeNeedsReview,
+				Summary:    report.SanitizeSummary("requires interactive arcus apply: "+strings.Join(prev.InteractiveReasons, "; "), 240),
+				DurationMS: r.env.Now().Sub(start).Milliseconds(),
+			}
+		}
+		dotHead := opts.dotRev
+		if repo != nil {
+			if h, herr := repo.Head(ctx); herr == nil && validCommitRe.MatchString(h) {
+				dotHead = h
+			}
+		}
+		if !validCommitRe.MatchString(dotHead) {
+			return report.StageResult{
+				Stage:      "arcus",
+				Outcome:    report.OutcomeNeedsReview,
+				Summary:    fmt.Sprintf("%d pending arcus step(s) (no pinned dotfiles commit for safe apply)", len(prev.Steps)),
+				DurationMS: r.env.Now().Sub(start).Milliseconds(),
+			}
+		}
+		_, applyErrOut, applyErr := r.runCapturedUncancellable(r.stderr, "arcus", []string{"apply", "-non-interactive", "-safe-dot-rev", dotHead})
+		if applyErr != nil {
+			msg := firstErrLine(applyErrOut, applyErr)
+			low := strings.ToLower(applyErrOut + " " + applyErr.Error())
+			if strings.Contains(low, "needs review") || strings.Contains(low, "interactive terminal") ||
+				strings.Contains(low, "missing build dependencies") || strings.Contains(low, "uncommitted changes") ||
+				strings.Contains(low, "commit mismatch") || strings.Contains(low, "flag provided but not defined") {
+				return report.StageResult{
+					Stage:      "arcus",
+					Outcome:    report.OutcomeNeedsReview,
+					Summary:    report.SanitizeSummary(msg, 240),
+					DurationMS: r.env.Now().Sub(start).Milliseconds(),
+				}
+			}
+			return report.StageResult{
+				Stage:      "arcus",
+				Outcome:    report.OutcomeFailed,
+				Summary:    report.SanitizeSummary("arcus safe apply failed: "+msg, 240),
+				DurationMS: r.env.Now().Sub(start).Milliseconds(),
+			}
+		}
+		return report.StageResult{
+			Stage:      "arcus",
+			Outcome:    report.OutcomeOK,
+			Summary:    fmt.Sprintf("applied %d safe arcus step(s)", len(prev.Steps)),
 			DurationMS: r.env.Now().Sub(start).Milliseconds(),
 		}
 	}
@@ -1147,7 +1224,7 @@ func (r *runner) runDotPushStage(ctx context.Context, cfg config.Config, repo *d
 		}
 	}
 
-	rep.Approvals = report.ApprovalSync{Status: res.Status, Message: res.Message}
+	rep.Approvals = report.ApprovalSync{Status: res.Status, Message: res.Message, PushedSHA: res.PushedSHA}
 	switch res.Status {
 	case "none":
 		return report.StageResult{
@@ -1441,6 +1518,7 @@ func (r *runner) checkCmd(ctx context.Context, args []string) int {
 		aurOutdated []report.AURPending
 		aurErr      string
 		advisories  report.Advisories
+		dotStatus   *report.DotStatus
 	)
 
 	if probeSudo {
@@ -1525,6 +1603,24 @@ func (r *runner) checkCmd(ctx context.Context, args []string) int {
 				ForceRescan: rescan,
 			})
 		}()
+
+		if cfg.Dotfiles != "" {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				dCtx, cancel := context.WithTimeout(checkCtx, 10*time.Second)
+				defer cancel()
+				ins := dotgit.Inspect(dCtx, cfg.Dotfiles, r.homeDir(), r.xdgConfig(), cfg.AUR == "aurlock", true)
+				dotStatus = &report.DotStatus{
+					Tracked:    ins.Tracked,
+					Branch:     ins.Branch,
+					Commit:     ins.Commit,
+					Dirty:      ins.Dirty,
+					DirtyFiles: ins.DirtyFiles,
+					Blocked:    ins.Blocked,
+				}
+			}()
+		}
 	}
 
 	wg.Wait()
@@ -1542,6 +1638,7 @@ func (r *runner) checkCmd(ctx context.Context, args []string) int {
 		rep.AUROutdated = aurOutdated
 		rep.AURError = aurErr
 		rep.Advisories = advisories
+		rep.Dot = dotStatus
 	} else {
 		rep.Advisories.DualBinaryWarning = dualWarn
 	}
@@ -1837,7 +1934,7 @@ func (r *runner) approveAURCmd(ctx context.Context, args []string) int {
 		}); aerr != nil {
 			out.Approvals = report.ApprovalSync{Status: "push_failed", Message: aerr.Error()}
 		} else {
-			out.Approvals = report.ApprovalSync{Status: pres.Status, Message: pres.Message}
+			out.Approvals = report.ApprovalSync{Status: pres.Status, Message: pres.Message, PushedSHA: pres.PushedSHA}
 		}
 	}
 
