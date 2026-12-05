@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/grunclepug/tend/internal/config"
@@ -157,7 +158,7 @@ func (r *runner) runCmd(ctx context.Context, args []string) int {
 
 	// Stage 0: preflight (acquire tend.lock, verify optional dotfiles, probe sudo if needed).
 	preStart := r.env.Now()
-	lk, err := lock.Acquire(r.tendLockPath())
+	lk, err := lock.AcquireRetry(r.tendLockPath(), 150*time.Millisecond)
 	if err != nil {
 		rep.Status = "blocked"
 		now := r.env.Now().UTC()
@@ -1189,6 +1190,7 @@ func (r *runner) runPostChecksStage(ctx context.Context, cfg config.Config, back
 		AURHelper:       cfg.AUR,
 		Services:        cfg.Services,
 		DualBinaryWarn:  dualWarn,
+		StateDir:        r.tendStateDir(),
 	})
 	rep.Advisories = adv
 
@@ -1206,7 +1208,17 @@ func (r *runner) runPostChecksStage(ctx context.Context, cfg config.Config, back
 		notes = append(notes, fmt.Sprintf("%d config drift file(s)", len(adv.PacnewFiles)))
 	}
 	if len(adv.RebuildPackages) > 0 {
-		notes = append(notes, fmt.Sprintf("%d package(s) need rebuild", len(adv.RebuildPackages)))
+		label := fmt.Sprintf("%d package(s) need rebuild", len(adv.RebuildPackages))
+		if adv.RebuildStale {
+			label += " (stale)"
+		}
+		notes = append(notes, label)
+	}
+	if adv.RebuildSkipped != "" {
+		notes = append(notes, "rebuild check "+adv.RebuildSkipped)
+	}
+	if adv.RebuildError != "" {
+		notes = append(notes, "rebuild check error: "+adv.RebuildError)
 	}
 	if adv.RebootRequired {
 		notes = append(notes, "reboot required")
@@ -1341,10 +1353,20 @@ func (r *runner) printHumanSummary(rep report.RunReport) {
 		}
 	}
 	if len(rep.Advisories.RebuildPackages) > 0 {
-		fmt.Fprintf(r.stdout, "\nPackages needing rebuild:\n")
+		staleTag := ""
+		if rep.Advisories.RebuildStale {
+			staleTag = " (stale)"
+		}
+		fmt.Fprintf(r.stdout, "\nPackages needing rebuild%s:\n", staleTag)
 		for _, rb := range rep.Advisories.RebuildPackages {
 			fmt.Fprintf(r.stdout, "  %s -> %s\n", rb.Package, rb.Hint)
 		}
+	}
+	if rep.Advisories.RebuildSkipped != "" {
+		fmt.Fprintf(r.stdout, "\nRebuild check: %s\n", rep.Advisories.RebuildSkipped)
+	}
+	if rep.Advisories.RebuildError != "" {
+		fmt.Fprintf(r.stdout, "\nRebuild check error: %s\n", rep.Advisories.RebuildError)
 	}
 	if rep.Advisories.RebootRequired {
 		fmt.Fprintf(r.stdout, "\nReboot required: %s\n", rep.Advisories.RebootReason)
@@ -1368,11 +1390,12 @@ type aurlockOutdatedOut struct {
 func (r *runner) checkCmd(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("check", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	var probeSudo, jsonOut bool
+	var probeSudo, jsonOut, rescan bool
 	var runID string
 	fs.BoolVar(&probeSudo, "probe-sudo", false, "")
 	fs.StringVar(&runID, "run-id", "", "")
 	fs.BoolVar(&jsonOut, "json", false, "")
+	fs.BoolVar(&rescan, "rescan", false, "")
 	if err := fs.Parse(args); err != nil {
 		return r.emitRunError(jsonOut, fmt.Errorf("check: %w", err))
 	}
@@ -1404,38 +1427,71 @@ func (r *runner) checkCmd(ctx context.Context, args []string) int {
 		rep.ConfigError = cfgErr.Error()
 		rep.Features = report.Features{}
 	}
+	// Bound overall check runtime under Backplane's 60s SSH read timeout so
+	// a single wedged check degrades to its field error rather than failing
+	// the entire JSON report.
+	checkCtx, checkCancel := context.WithTimeout(ctx, 50*time.Second)
+	defer checkCancel()
+
+	var (
+		wg          sync.WaitGroup
+		sudoReady   *bool
+		pkgs        []report.PackageUpdate
+		pkgsErr     string
+		aurOutdated []report.AURPending
+		aurErr      string
+		advisories  report.Advisories
+	)
+
 	if probeSudo {
-		ok := r.probeSudo(ctx, tendBin, binErr) == nil
-		rep.SudoReady = &ok
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			pCtx, cancel := context.WithTimeout(checkCtx, 10*time.Second)
+			defer cancel()
+			ok := r.probeSudo(pCtx, tendBin, binErr) == nil
+			sudoReady = &ok
+		}()
 	}
 
 	if cfgErr == nil {
 		if cfg.Packages {
-			if pkgs, err := osbackend.CheckPackages(ctx, backend); err != nil {
-				rep.PackagesError = report.SanitizeSummary(err.Error(), 240)
-			} else {
-				rep.PackagesPending = pkgs
-				rep.PackagesCount = len(pkgs)
-				for _, p := range pkgs {
-					if p.Major {
-						rep.PackagesMajor++
-					}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				pCtx, cancel := context.WithTimeout(checkCtx, 30*time.Second)
+				defer cancel()
+				res, err := osbackend.CheckPackages(pCtx, backend, r.tendStateDir())
+				if err != nil {
+					pkgsErr = report.SanitizeSummary(err.Error(), 240)
+					return
 				}
-			}
+				pkgs = res
+			}()
 		}
 
 		if backend == osbackend.BackendPacman && cfg.AUR == "aurlock" {
 			if _, err := exec.LookPath("aurlock"); err == nil {
-				stdout, stderr, err := r.runCaptured(ctx, nil, "aurlock", []string{"outdated", "--json"})
-				if err != nil {
-					rep.AURError = report.SanitizeSummary(firstErrLine(stderr, err), 240)
+				if rep.LockHeld {
+					aurErr = "skipped while tend.lock is held"
 				} else {
-					var out aurlockOutdatedOut
-					if jerr := json.Unmarshal([]byte(stdout), &out); jerr != nil {
-						rep.AURError = "parse aurlock outdated json: " + jerr.Error()
-					} else {
-						rep.AUROutdated = out.Packages
-					}
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						aCtx, cancel := context.WithTimeout(checkCtx, 30*time.Second)
+						defer cancel()
+						stdout, stderr, err := r.runCaptured(aCtx, nil, "aurlock", []string{"outdated", "--json"})
+						if err != nil {
+							aurErr = report.SanitizeSummary(firstErrLine(stderr, err), 240)
+							return
+						}
+						var out aurlockOutdatedOut
+						if jerr := json.Unmarshal([]byte(stdout), &out); jerr != nil {
+							aurErr = "parse aurlock outdated json: " + jerr.Error()
+							return
+						}
+						aurOutdated = out.Packages
+					}()
 				}
 			}
 		}
@@ -1447,14 +1503,45 @@ func (r *runner) checkCmd(ctx context.Context, args []string) int {
 		}
 
 		// Read-only OS + configured service advisories (never duplicate arcus status / dot fetch).
-		rep.Advisories = osbackend.CheckAdvisories(ctx, backend, osbackend.AdvisoryOpts{
-			IncludeOSChecks: cfg.Checks,
-			IncludeArcus:    false,
-			ArcusEnabled:    cfg.Arcus,
-			AURHelper:       cfg.AUR,
-			Services:        cfg.Services,
-			DualBinaryWarn:  dualWarn,
-		})
+		tendLockPath := r.tendLockPath()
+		initialLockHeld := rep.LockHeld
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			advCtx, cancel := context.WithTimeout(checkCtx, 45*time.Second)
+			defer cancel()
+			advisories = osbackend.CheckAdvisories(advCtx, backend, osbackend.AdvisoryOpts{
+				IncludeOSChecks: cfg.Checks,
+				IncludeArcus:    false,
+				ArcusEnabled:    cfg.Arcus,
+				AURHelper:       cfg.AUR,
+				Services:        cfg.Services,
+				DualBinaryWarn:  dualWarn,
+				StateDir:        r.tendStateDir(),
+				SkipLiveRebuild: initialLockHeld,
+				SkipLiveRebuildFn: func() bool {
+					return initialLockHeld || lock.IsHeld(tendLockPath)
+				},
+				ForceRescan: rescan,
+			})
+		}()
+	}
+
+	wg.Wait()
+
+	rep.SudoReady = sudoReady
+	if cfgErr == nil {
+		rep.PackagesPending = pkgs
+		rep.PackagesCount = len(pkgs)
+		for _, p := range pkgs {
+			if p.Major {
+				rep.PackagesMajor++
+			}
+		}
+		rep.PackagesError = pkgsErr
+		rep.AUROutdated = aurOutdated
+		rep.AURError = aurErr
+		rep.Advisories = advisories
 	} else {
 		rep.Advisories.DualBinaryWarning = dualWarn
 	}
@@ -1484,6 +1571,36 @@ func (r *runner) checkCmd(ctx context.Context, args []string) int {
 		fmt.Fprintf(r.stdout, "aur outdated: %d\n", len(rep.AUROutdated))
 		if rep.AURError != "" {
 			fmt.Fprintf(r.stdout, "aur error: %s\n", rep.AURError)
+		}
+	}
+	if rep.Advisories.RebuildSkipped != "" {
+		fmt.Fprintf(r.stdout, "rebuild check: %s\n", rep.Advisories.RebuildSkipped)
+	}
+	if rep.Advisories.RebuildError != "" {
+		fmt.Fprintf(r.stdout, "rebuild check error: %s\n", rep.Advisories.RebuildError)
+	}
+	if len(rep.Advisories.RebuildPackages) > 0 {
+		staleTag := ""
+		if rep.Advisories.RebuildStale {
+			staleTag = " (stale)"
+		}
+		fmt.Fprintf(r.stdout, "rebuilds needed: %d%s\n", len(rep.Advisories.RebuildPackages), staleTag)
+		for _, rb := range rep.Advisories.RebuildPackages {
+			if rb.Hint != "" {
+				fmt.Fprintf(r.stdout, "  %s -> %s\n", rb.Package, rb.Hint)
+			} else {
+				fmt.Fprintf(r.stdout, "  %s\n", rb.Package)
+			}
+		}
+	} else if rescan && rep.Advisories.RebuildSkipped == "" && rep.Advisories.RebuildError == "" {
+		if backend == osbackend.BackendPacman && cfg.Checks {
+			if _, err := exec.LookPath("checkrebuild"); err == nil {
+				fmt.Fprintf(r.stdout, "rebuilds needed: 0\n")
+			} else {
+				fmt.Fprintf(r.stdout, "rebuild check: checkrebuild not installed\n")
+			}
+		} else {
+			fmt.Fprintf(r.stdout, "rebuild check: not applicable\n")
 		}
 	}
 	if rep.Advisories.RebootRequired {
@@ -1622,7 +1739,7 @@ func (r *runner) approveAURCmd(ctx context.Context, args []string) int {
 		Status:        "completed",
 	}
 
-	lk, err := lock.Acquire(r.tendLockPath())
+	lk, err := lock.AcquireRetry(r.tendLockPath(), 150*time.Millisecond)
 	if err != nil {
 		out.Status = "blocked"
 		out.Error = err.Error()

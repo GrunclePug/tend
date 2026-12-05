@@ -57,6 +57,7 @@ tend                                        # interactive run of the configured 
 tend --skip packages                        # skip OS package upgrades
 tend --only rustup,flatpak                  # run specific stages or configured steps
 tend check --json                           # read-only pending updates, advisories, and last run
+tend check --rescan                         # bypass rebuild cache and force a fresh checkrebuild scan
 tend restart <service>                      # restart a configured [[service]] outside its cgroup
 tend diff-aur <pkgbase> <commit> --json     # inspect AUR diff (requires aur = "aurlock")
 tend advise-aur <pkgbase> <commit> --json   # AI second opinion via aurlock

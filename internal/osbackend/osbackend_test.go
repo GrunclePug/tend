@@ -24,7 +24,7 @@ func TestCheckPackagesAndGenericServices(t *testing.T) {
 
 	// Fake checkupdates (Arch).
 	writeFakeBin(t, binDir, "checkupdates", `printf 'linux 6.18.1-1 -> 6.18.2-1\nripgrep 14.1.0-1 -> 14.1.1-1\n'`)
-	pkgs, err := CheckPackages(ctx, BackendPacman)
+	pkgs, err := CheckPackages(ctx, BackendPacman, t.TempDir())
 	if err != nil {
 		t.Fatalf("CheckPackages pacman: %v", err)
 	}
@@ -38,7 +38,7 @@ Reading package lists...
 Inst linux-image-6.12.0-amd64 [6.12.0-1] (6.12.0-2 Debian:13/stable [amd64])
 Inst curl [8.10.0-1] (8.10.1-1 Debian:13/stable [amd64])
 EOF`)
-	aptPkgs, err := CheckPackages(ctx, BackendApt)
+	aptPkgs, err := CheckPackages(ctx, BackendApt, "")
 	if err != nil {
 		t.Fatalf("CheckPackages apt: %v", err)
 	}

@@ -15,10 +15,12 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/grunclepug/tend/internal/config"
+	"github.com/grunclepug/tend/internal/lock"
 	"github.com/grunclepug/tend/internal/report"
 )
 
@@ -30,12 +32,16 @@ const (
 
 // AdvisoryOpts configures which read-only advisories CheckAdvisories runs.
 type AdvisoryOpts struct {
-	IncludeOSChecks bool
-	IncludeArcus    bool // run `arcus doctor` + `arcus update -n` (post-checks during run; omitted in `tend check`)
-	ArcusEnabled    bool // whether arcus is enabled in config (for rebuild hints)
-	AURHelper       string
-	Services        []config.Service
-	DualBinaryWarn  string
+	IncludeOSChecks   bool
+	IncludeArcus      bool // run `arcus doctor` + `arcus update -n` (post-checks during run; omitted in `tend check`)
+	ArcusEnabled      bool // whether arcus is enabled in config (for rebuild hints)
+	AURHelper         string
+	Services          []config.Service
+	DualBinaryWarn    string
+	StateDir          string      // tend state dir for rebuild-cache.json (optional)
+	SkipLiveRebuild   bool        // skip live checkrebuild when tend.lock is already held
+	SkipLiveRebuildFn func() bool // optional live re-check of tend.lock before/after waiting on rebuild-scan.lock
+	ForceRescan       bool        // bypass rebuild-cache.json and force a fresh checkrebuild scan
 }
 
 // Detect identifies the host package manager and whether it is Proxmox VE.
@@ -74,12 +80,14 @@ func isMajorPackage(backend, name string) bool {
 }
 
 // CheckPackages performs a rootless read-only check of pending OS repo updates.
-// On Arch it runs `checkupdates` (never `pacman -Sy`); on Debian/Ubuntu it runs
+// On Arch it runs `checkupdates` (never `pacman -Sy`), using stateDir for a
+// private CHECKUPDATES_DB serialized by flock so overlapping tend check
+// processes never collide on /tmp/checkup-db-$UID; on Debian/Ubuntu it runs
 // `apt-get -s upgrade --with-new-pkgs` so phased updates aren't false positives.
-func CheckPackages(ctx context.Context, backend string) ([]report.PackageUpdate, error) {
+func CheckPackages(ctx context.Context, backend, stateDir string) ([]report.PackageUpdate, error) {
 	switch backend {
 	case BackendPacman:
-		return checkPacmanUpdates(ctx)
+		return checkPacmanUpdates(ctx, stateDir)
 	case BackendApt:
 		return checkAptUpdates(ctx)
 	default:
@@ -87,29 +95,41 @@ func CheckPackages(ctx context.Context, backend string) ([]report.PackageUpdate,
 	}
 }
 
-func checkPacmanUpdates(ctx context.Context) ([]report.PackageUpdate, error) {
+func checkPacmanUpdates(ctx context.Context, stateDir string) ([]report.PackageUpdate, error) {
 	if _, err := exec.LookPath("checkupdates"); err != nil {
 		return nil, errors.New("checkupdates not installed (install pacman-contrib)")
 	}
-	cmd := exec.CommandContext(ctx, "checkupdates")
-	cmd.Env = append(os.Environ(), "LC_ALL=C")
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	err := cmd.Run()
+	extraEnv := []string{"LC_ALL=C"}
+	if stateDir != "" {
+		lk, err := lock.AcquireContext(ctx, filepath.Join(stateDir, "checkupdates.lock"))
+		if err != nil {
+			return nil, fmt.Errorf("checkupdates lock: %w", err)
+		}
+		dbDir := filepath.Join(stateDir, "checkupdates-db")
+		dbLock := filepath.Join(dbDir, "db.lck")
+		// Clear any stale private db.lck left behind by a SIGKILL/crash or
+		// unquoted CHECKUPDATES_DB cleanup trap before and after running checkupdates.
+		_ = os.Remove(dbLock)
+		defer func() {
+			_ = os.Remove(dbLock)
+			_ = lk.Close()
+		}()
+		extraEnv = append(extraEnv, "CHECKUPDATES_DB="+dbDir)
+	}
+	stdout, stderr, err := runBoundedOutput(ctx, "checkupdates", nil, extraEnv, nil)
 	if err != nil {
 		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && exitErr.ExitCode() == 2 && stdout.Len() == 0 {
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 2 && len(stdout) == 0 {
 			return nil, nil
 		}
-		msg := strings.TrimSpace(stderr.String())
+		msg := strings.TrimSpace(stderr)
 		if msg == "" {
 			msg = err.Error()
 		}
 		return nil, errors.New(msg)
 	}
 	var updates []report.PackageUpdate
-	sc := bufio.NewScanner(&stdout)
+	sc := bufio.NewScanner(strings.NewReader(stdout))
 	for sc.Scan() {
 		f := strings.Fields(sc.Text())
 		if len(f) >= 4 && f[2] == "->" {
@@ -127,20 +147,16 @@ func checkPacmanUpdates(ctx context.Context) ([]report.PackageUpdate, error) {
 var aptInstRe = regexp.MustCompile(`^Inst\s+(\S+)\s+(?:\[(\S+)\]\s+)?\((\S+)`)
 
 func checkAptUpdates(ctx context.Context) ([]report.PackageUpdate, error) {
-	cmd := exec.CommandContext(ctx, "apt-get", "-s", "upgrade", "--with-new-pkgs")
-	cmd.Env = append(os.Environ(), "LC_ALL=C", "DEBIAN_FRONTEND=noninteractive")
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(stderr.String())
+	stdout, stderr, err := runBoundedOutput(ctx, "apt-get", []string{"-s", "upgrade", "--with-new-pkgs"}, []string{"LC_ALL=C", "DEBIAN_FRONTEND=noninteractive"}, nil)
+	if err != nil {
+		msg := strings.TrimSpace(stderr)
 		if msg == "" {
 			msg = err.Error()
 		}
 		return nil, errors.New(msg)
 	}
 	var updates []report.PackageUpdate
-	sc := bufio.NewScanner(&stdout)
+	sc := bufio.NewScanner(strings.NewReader(stdout))
 	for sc.Scan() {
 		m := aptInstRe.FindStringSubmatch(sc.Text())
 		if m == nil {
@@ -182,36 +198,51 @@ func PacmanQuHasUpdates(ctx context.Context) (bool, error) {
 	return len(bytes.TrimSpace(stdout.Bytes())) > 0, nil
 }
 
-// CheckAdvisories collects non-fatal post-check health advisories.
+// CheckAdvisories collects non-fatal post-check health advisories, running
+// independent read-only collectors concurrently while keeping user service
+// check scripts serial among themselves.
 func CheckAdvisories(ctx context.Context, backend string, opts AdvisoryOpts) report.Advisories {
-	var adv report.Advisories
-	adv.DualBinaryWarning = opts.DualBinaryWarn
+	var (
+		doctorIssues     int
+		doctorOutput     string
+		arcusUpdateAvail string
+		pacnewFiles      []string
+		rebuildRes       rebuildResult
+		rebootRequired   bool
+		rebootReason     string
+		servicesPending  []report.ServicePending
+	)
+
+	var wg sync.WaitGroup
 
 	// 1. Optional arcus doctor + arcus release availability (during `tend run` when arcus = true).
 	if opts.IncludeArcus && opts.ArcusEnabled {
 		if _, err := exec.LookPath("arcus"); err == nil {
-			cmd := exec.CommandContext(ctx, "arcus", "doctor")
-			out, err := cmd.CombinedOutput()
-			txt := strings.TrimSpace(string(out))
-			if txt != "" {
-				adv.DoctorOutput = txt
-			}
-			if err != nil {
-				adv.DoctorIssues = countDoctorIssues(txt)
-				if adv.DoctorIssues == 0 {
-					adv.DoctorIssues = 1
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				out, errOut, err := runBoundedOutput(ctx, "arcus", []string{"doctor"}, nil, nil)
+				txt := strings.TrimSpace(out + "\n" + errOut)
+				if txt != "" {
+					doctorOutput = txt
 				}
-			}
-			updCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			uOut, _ := exec.CommandContext(updCtx, "arcus", "update", "-n").CombinedOutput()
-			cancel()
-			for line := range strings.Lines(string(uOut)) {
-				t := strings.TrimSpace(line)
-				if strings.HasPrefix(t, "Update ") {
-					adv.ArcusUpdateAvail = t
-					break
+				if err != nil {
+					doctorIssues = countDoctorIssues(txt)
+					if doctorIssues == 0 {
+						doctorIssues = 1
+					}
 				}
-			}
+				updCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				uOut, uErr, _ := runBoundedOutput(updCtx, "arcus", []string{"update", "-n"}, nil, nil)
+				cancel()
+				for line := range strings.Lines(uOut + "\n" + uErr) {
+					t := strings.TrimSpace(line)
+					if strings.HasPrefix(t, "Update ") {
+						arcusUpdateAvail = t
+						break
+					}
+				}
+			}()
 		}
 	}
 
@@ -219,26 +250,54 @@ func CheckAdvisories(ctx context.Context, backend string, opts AdvisoryOpts) rep
 	if opts.IncludeOSChecks {
 		switch backend {
 		case BackendPacman:
-			adv.PacnewFiles = scanConfigDriftFiles("/etc", []string{".pacnew", ".pacsave"})
-			adv.RebuildPackages = checkRebuildArch(ctx, opts.ArcusEnabled, opts.AURHelper)
-			if reboot, reason := checkArchKernelReboot(ctx); reboot {
-				adv.RebootRequired = true
-				adv.RebootReason = reason
-			}
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				pacnewFiles = scanConfigDriftFiles(ctx, "/etc", []string{".pacnew", ".pacsave"})
+				rebootRequired, rebootReason = checkArchKernelReboot(ctx)
+			}()
+			go func() {
+				defer wg.Done()
+				rebuildRes = checkRebuildArch(ctx, opts)
+			}()
 		case BackendApt:
-			adv.PacnewFiles = scanConfigDriftFiles("/etc", []string{".dpkg-dist", ".dpkg-new", ".ucf-dist"})
-			if _, err := os.Stat("/var/run/reboot-required"); err == nil {
-				adv.RebootRequired = true
-				adv.RebootReason = "/var/run/reboot-required present"
-			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				pacnewFiles = scanConfigDriftFiles(ctx, "/etc", []string{".dpkg-dist", ".dpkg-new", ".ucf-dist"})
+				if _, err := os.Stat("/var/run/reboot-required"); err == nil {
+					rebootRequired = true
+					rebootReason = "/var/run/reboot-required present"
+				}
+			}()
 		}
 	}
 
-	// 3. Configured watched-service drift checks.
+	// 3. Configured watched-service drift checks (serial among themselves).
 	if len(opts.Services) > 0 {
-		adv.ServicesPending = CheckServices(ctx, opts.Services)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			servicesPending = CheckServices(ctx, opts.Services)
+		}()
 	}
-	return adv
+
+	wg.Wait()
+
+	return report.Advisories{
+		DoctorIssues:      doctorIssues,
+		DoctorOutput:      doctorOutput,
+		ArcusUpdateAvail:  arcusUpdateAvail,
+		PacnewFiles:       pacnewFiles,
+		RebuildPackages:   rebuildRes.Items,
+		RebuildStale:      rebuildRes.Stale,
+		RebuildSkipped:    rebuildRes.Skipped,
+		RebuildError:      rebuildRes.Error,
+		RebootRequired:    rebootRequired,
+		RebootReason:      rebootReason,
+		ServicesPending:   servicesPending,
+		DualBinaryWarning: opts.DualBinaryWarn,
+	}
 }
 
 // CheckServices runs each configured service's read-only check argv under a
@@ -314,17 +373,22 @@ func CheckServices(ctx context.Context, services []config.Service) []report.Serv
 }
 
 type limitedBuffer struct {
-	buf bytes.Buffer
-	max int
+	buf       bytes.Buffer
+	max       int
+	truncated bool
 }
 
 func (l *limitedBuffer) Write(p []byte) (int, error) {
-	if rem := l.max - l.buf.Len(); rem > 0 {
+	rem := l.max - l.buf.Len()
+	if rem > 0 {
 		if len(p) > rem {
 			l.buf.Write(p[:rem])
+			l.truncated = true
 		} else {
 			l.buf.Write(p)
 		}
+	} else if len(p) > 0 {
+		l.truncated = true
 	}
 	return len(p), nil
 }
@@ -340,9 +404,12 @@ func countDoctorIssues(out string) int {
 	return n
 }
 
-func scanConfigDriftFiles(root string, suffixes []string) []string {
+func scanConfigDriftFiles(ctx context.Context, root string, suffixes []string) []string {
 	var found []string
 	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return fs.SkipAll
+		}
 		if err != nil {
 			return nil
 		}
@@ -365,59 +432,12 @@ func scanConfigDriftFiles(root string, suffixes []string) []string {
 	return found
 }
 
-func checkRebuildArch(ctx context.Context, arcusEnabled bool, aurHelper string) []report.RebuildItem {
-	if _, err := exec.LookPath("checkrebuild"); err != nil {
-		return nil
-	}
-	out, err := exec.CommandContext(ctx, "checkrebuild").Output()
-	if err != nil && len(out) == 0 {
-		return nil
-	}
-	var items []report.RebuildItem
-	for line := range strings.Lines(string(out)) {
-		f := strings.Fields(line)
-		if len(f) < 2 {
-			continue
-		}
-		kind, pkg := f[0], f[1]
-		var hint string
-		if strings.EqualFold(kind, "foreign") {
-			switch aurHelper {
-			case "aurlock":
-				hint = "aurlock install " + pkg
-				if arcusEnabled {
-					hint += " (or arcus rebuild " + pkg + " for own builds)"
-				}
-			case "yay", "paru":
-				hint = aurHelper + " -S --rebuild " + pkg
-				if arcusEnabled {
-					hint += " (or arcus rebuild " + pkg + " for own builds)"
-				}
-			default:
-				if arcusEnabled {
-					hint = "arcus rebuild " + pkg
-				} else {
-					hint = "rebuild " + pkg
-				}
-			}
-		} else {
-			if arcusEnabled {
-				hint = "arcus rebuild " + pkg
-			} else {
-				hint = "rebuild " + pkg
-			}
-		}
-		items = append(items, report.RebuildItem{Package: pkg, Hint: hint})
-	}
-	return items
-}
-
 func checkArchKernelReboot(ctx context.Context) (bool, string) {
-	out, err := exec.CommandContext(ctx, "uname", "-r").Output()
+	out, _, err := runBoundedOutput(ctx, "uname", []string{"-r"}, nil, nil)
 	if err != nil {
 		return false, ""
 	}
-	running := strings.TrimSpace(string(out))
+	running := strings.TrimSpace(out)
 	if running == "" {
 		return false, ""
 	}
@@ -425,6 +445,70 @@ func checkArchKernelReboot(ctx context.Context) (bool, string) {
 		return true, "running kernel " + running + " replaced on disk"
 	}
 	return false, ""
+}
+
+type boundedOutput struct {
+	Stdout          string
+	Stderr          string
+	StdoutTruncated bool
+	WaitDelay       bool
+	Err             error
+}
+
+// runBoundedOutput executes a read-only subprocess in its own process group
+// (Setsid) with empty stdin (/dev/null), bounded output buffers, SIGTERM
+// group cancellation (allowing cleanup traps like checkupdates' db.lck removal
+// to run), and WaitDelay so grandchildren holding pipes can never hang the caller.
+func runBoundedOutput(ctx context.Context, name string, args []string, extraEnv, dropEnv []string) (string, string, error) {
+	res := runBoundedOutputInDir(ctx, "", name, args, extraEnv, dropEnv)
+	return res.Stdout, res.Stderr, res.Err
+}
+
+func runBoundedOutputInDir(ctx context.Context, dir, name string, args []string, extraEnv, dropEnv []string) boundedOutput {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Dir = dir
+	cmd.Stdin = nil
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.WaitDelay = 3 * time.Second
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM); err == nil {
+				return nil
+			}
+			return cmd.Process.Kill()
+		}
+		return nil
+	}
+	if len(extraEnv) > 0 || len(dropEnv) > 0 {
+		drop := make(map[string]bool, len(dropEnv))
+		for _, k := range dropEnv {
+			drop[k] = true
+		}
+		var env []string
+		for _, kv := range os.Environ() {
+			if k, _, ok := strings.Cut(kv, "="); ok && drop[k] {
+				continue
+			}
+			env = append(env, kv)
+		}
+		cmd.Env = append(env, extraEnv...)
+	}
+	stdout := &limitedBuffer{max: 4 << 20}
+	stderr := &limitedBuffer{max: 4 << 20}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	err := cmd.Run()
+	waitDelay := errors.Is(err, exec.ErrWaitDelay)
+	if waitDelay && cmd.ProcessState != nil && cmd.ProcessState.Success() {
+		err = nil
+	}
+	return boundedOutput{
+		Stdout:          stdout.buf.String(),
+		Stderr:          stderr.buf.String(),
+		StdoutTruncated: stdout.truncated,
+		WaitDelay:       waitDelay,
+		Err:             err,
+	}
 }
 
 // InsideUnitCgroup reports whether the current process belongs to the exact

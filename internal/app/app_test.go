@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/grunclepug/tend/internal/lock"
 	"github.com/grunclepug/tend/internal/report"
 )
 
@@ -614,5 +615,91 @@ func TestInterruptedRunReportsInterruptedAndExitsNonZero(t *testing.T) {
 		if s.Stage == "dot-pull" && s.Outcome != report.OutcomeSkipped {
 			t.Fatalf("expected dot-pull to be skipped when already interrupted, got %+v", s)
 		}
+	}
+}
+
+func TestCheckRescanFlagAndHumanOutput(t *testing.T) {
+	f := newFakeFixture(t, "pacman", true)
+	countFile := filepath.Join(f.base, "cr-calls")
+	modeFile := filepath.Join(f.base, "cr-mode")
+	if err := os.WriteFile(modeFile, []byte("foreign\tpkg-a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.writeBin("checkrebuild", "#!/bin/sh\necho x >> "+countFile+"\nwhile IFS= read -r line; do printf '%s\\n' \"$line\"; done < "+modeFile+"\n")
+
+	runCheck := func(args ...string) (int, string, string) {
+		var out, errBuf bytes.Buffer
+		code := Run(context.Background(), Env{
+			Args:             append([]string{"check"}, args...),
+			Stdin:            strings.NewReader(""),
+			Stdout:           &out,
+			Stderr:           &errBuf,
+			TTY:              false,
+			Version:          "0.2.1",
+			TendBin:          BinPathUsr,
+			Hostname:         func() (string, error) { return "testbox", nil },
+			InsideUnitCgroup: func(string) bool { return false },
+		})
+		return code, out.String(), errBuf.String()
+	}
+
+	// 1. Human check prints rebuild findings.
+	code, stdout, stderr := runCheck()
+	if code != 0 {
+		t.Fatalf("tend check: code=%d stderr=%s", code, stderr)
+	}
+	if !strings.Contains(stdout, "rebuilds needed: 1") || !strings.Contains(stdout, "pkg-a ->") {
+		t.Fatalf("expected rebuild output in human tend check, got:\n%s", stdout)
+	}
+
+	// 2. --rescan forces a fresh scan even when cache would otherwise hit, and prints 0 when clean.
+	if err := os.WriteFile(modeFile, []byte(""), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr = runCheck("--rescan")
+	if code != 0 {
+		t.Fatalf("tend check --rescan: code=%d stderr=%s", code, stderr)
+	}
+	if !strings.Contains(stdout, "rebuilds needed: 0") {
+		t.Fatalf("expected explicit 'rebuilds needed: 0' on human --rescan, got:\n%s", stdout)
+	}
+	rawCalls, _ := os.ReadFile(countFile)
+	if calls := len(strings.Split(strings.TrimSpace(string(rawCalls)), "\n")); calls != 2 {
+		t.Fatalf("expected --rescan to invoke checkrebuild a second time, got %d calls", calls)
+	}
+
+	// 3. When tend.lock is held, --rescan respects the safety skip and reports it in JSON & human output.
+	tendLock := filepath.Join(f.homeDir, ".local", "state", "tend", "tend.lock")
+	lk, err := lock.Acquire(tendLock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lk.Close()
+
+	code, stdout, stderr = runCheck("--rescan", "--json")
+	if code != 0 {
+		t.Fatalf("tend check --rescan --json (locked): code=%d stderr=%s", code, stderr)
+	}
+	var rep report.CheckReport
+	if err := json.Unmarshal([]byte(stdout), &rep); err != nil {
+		t.Fatalf("unmarshal check json: %v\n%s", err, stdout)
+	}
+	if !rep.LockHeld || rep.Advisories.RebuildSkipped == "" {
+		t.Fatalf("expected lock_held=true and rebuild_skipped set, got lock_held=%v adv=%+v", rep.LockHeld, rep.Advisories)
+	}
+	rawCalls, _ = os.ReadFile(countFile)
+	if calls := len(strings.Split(strings.TrimSpace(string(rawCalls)), "\n")); calls != 2 {
+		t.Fatalf("expected locked --rescan not to invoke checkrebuild (want 2, got %d)", calls)
+	}
+	_ = lk.Close()
+
+	// 4. With checks = false, --rescan must NOT print a false "rebuilds needed: 0".
+	f.writeConfig("checks = false\n")
+	code, stdout, stderr = runCheck("--rescan")
+	if code != 0 {
+		t.Fatalf("tend check --rescan (checks=false): code=%d stderr=%s", code, stderr)
+	}
+	if strings.Contains(stdout, "rebuilds needed: 0") || !strings.Contains(stdout, "rebuild check: not applicable") {
+		t.Fatalf("expected 'rebuild check: not applicable' when checks=false, got:\n%s", stdout)
 	}
 }

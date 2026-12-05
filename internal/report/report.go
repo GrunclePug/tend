@@ -93,6 +93,9 @@ type Advisories struct {
 	ArcusUpdateAvail  string           `json:"arcus_update_available,omitempty"`
 	PacnewFiles       []string         `json:"pacnew_files,omitempty"`
 	RebuildPackages   []RebuildItem    `json:"rebuild_packages,omitempty"`
+	RebuildStale      bool             `json:"rebuild_stale,omitempty"`
+	RebuildSkipped    string           `json:"rebuild_skipped,omitempty"`
+	RebuildError      string           `json:"rebuild_error,omitempty"`
 	RebootRequired    bool             `json:"reboot_required"`
 	RebootReason      string           `json:"reboot_reason,omitempty"`
 	ServicesPending   []ServicePending `json:"services_pending,omitempty"`
