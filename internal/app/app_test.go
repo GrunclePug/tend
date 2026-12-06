@@ -248,6 +248,28 @@ run = ["fixture-step"]
 	}
 }
 
+func TestCheckWithoutStateHome(t *testing.T) {
+	f := newFakeFixture(t, "pacman", false)
+	t.Chdir(t.TempDir())
+	t.Setenv("HOME", "relative-home")
+	t.Setenv("XDG_STATE_HOME", "")
+
+	code, stdout, stderr := f.run("check", "--json")
+	if code != exitOK || stderr != "" {
+		t.Fatalf("exit=%d, stdout=%q, stderr=%q", code, stdout, stderr)
+	}
+	var rep report.CheckReport
+	if err := json.Unmarshal([]byte(stdout), &rep); err != nil {
+		t.Fatal(err)
+	}
+	if rep.PackagesCount != 1 || rep.LockHeld || rep.RunState != nil {
+		t.Fatalf("unexpected check report: %+v", rep)
+	}
+	if entries, err := os.ReadDir("."); err != nil || len(entries) != 0 {
+		t.Fatalf("checking working directory: entries=%v, err=%v", entries, err)
+	}
+}
+
 func TestZeroConfigRunsPackagesAndChecksOnly(t *testing.T) {
 	f := newFakeFixture(t, "pacman", false)
 	code, stdout, stderr := f.run("run", "--non-interactive", "--json", "--run-id", "zero-1")

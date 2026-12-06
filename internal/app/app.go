@@ -185,11 +185,10 @@ func (r *runner) resolveStateHome() error {
 }
 
 func (r *runner) tendStateDir() string {
+	if r.stateHome == "" {
+		return ""
+	}
 	return filepath.Join(r.stateHome, "tend")
-}
-
-func (r *runner) tendLockPath() string {
-	return filepath.Join(r.tendStateDir(), "tend.lock")
 }
 
 func (r *runner) arcusLockPath() string {

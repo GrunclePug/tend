@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -177,7 +178,7 @@ func (r *runner) runCmd(ctx context.Context, args []string) int {
 
 	// Stage 0: preflight (acquire tend.lock, verify optional dotfiles, probe sudo if needed).
 	preStart := r.env.Now()
-	lk, err := flock.AcquireRetry(r.tendLockPath(), 150*time.Millisecond)
+	lk, err := r.acquireTendLock()
 	if err != nil {
 		rep.Status = "blocked"
 		now := r.env.Now().UTC()
@@ -636,6 +637,14 @@ func (r *runner) withOptionalArcusLock(arcusEnabled bool, fn func() error) error
 		runtime.KeepAlive(arcusLk)
 	}()
 	return fn()
+}
+
+func (r *runner) acquireTendLock() (*flock.Lock, error) {
+	lk, err := flock.AcquireRetry(filepath.Join(r.tendStateDir(), "tend.lock"), 150*time.Millisecond)
+	if errors.Is(err, flock.ErrBusy) {
+		return nil, errors.New("already running (lock held)")
+	}
+	return lk, err
 }
 
 func (r *runner) runDotPullStage(ctx context.Context, opts runOpts, cfg config.Config, repo *dotgit.Repo) report.StageResult {
@@ -1495,8 +1504,12 @@ func (r *runner) checkCmd(ctx context.Context, args []string) int {
 		cfg = config.Default()
 	}
 
-	if err := r.resolveStateHome(); err != nil {
-		return r.emitRunError(jsonOut, err)
+	// Continue with read-only checks when there is no absolute state directory.
+	_ = r.resolveStateHome()
+	stateDir := r.tendStateDir()
+	var tendLockPath string
+	if stateDir != "" {
+		tendLockPath = filepath.Join(stateDir, "tend.lock")
 	}
 
 	backend, proxmox := osbackend.Detect()
@@ -1509,7 +1522,7 @@ func (r *runner) checkCmd(ctx context.Context, args []string) int {
 		Features:      cfg.Features(),
 		OSBackend:     backend,
 		Proxmox:       proxmox,
-		LockHeld:      flock.IsHeld(r.tendLockPath()),
+		LockHeld:      tendLockPath != "" && flock.IsHeld(tendLockPath),
 	}
 	if cfgErr != nil {
 		rep.ConfigError = cfgErr.Error()
@@ -1550,7 +1563,7 @@ func (r *runner) checkCmd(ctx context.Context, args []string) int {
 				defer wg.Done()
 				pCtx, cancel := context.WithTimeout(checkCtx, 30*time.Second)
 				defer cancel()
-				res, err := osbackend.CheckPackages(pCtx, backend, r.tendStateDir())
+				res, err := osbackend.CheckPackages(pCtx, backend, stateDir)
 				if err != nil {
 					pkgsErr = report.SanitizeSummary(err.Error(), 240)
 					return
@@ -1592,7 +1605,6 @@ func (r *runner) checkCmd(ctx context.Context, args []string) int {
 		}
 
 		// Read-only OS + configured service advisories (never duplicate arcus status / dot fetch).
-		tendLockPath := r.tendLockPath()
 		initialLockHeld := rep.LockHeld
 		wg.Add(1)
 		go func() {
@@ -1606,10 +1618,10 @@ func (r *runner) checkCmd(ctx context.Context, args []string) int {
 				AURHelper:       cfg.AUR,
 				Services:        cfg.Services,
 				DualBinaryWarn:  dualWarn,
-				StateDir:        r.tendStateDir(),
+				StateDir:        stateDir,
 				SkipLiveRebuild: initialLockHeld,
 				SkipLiveRebuildFn: func() bool {
-					return initialLockHeld || flock.IsHeld(tendLockPath)
+					return initialLockHeld || (tendLockPath != "" && flock.IsHeld(tendLockPath))
 				},
 				ForceRescan: rescan,
 			})
@@ -1654,8 +1666,10 @@ func (r *runner) checkCmd(ctx context.Context, args []string) int {
 		rep.Advisories.DualBinaryWarning = dualWarn
 	}
 
-	if rs, err := report.ReadRunState(r.tendStateDir(), runID, rep.LockHeld); err == nil {
-		rep.RunState = rs
+	if stateDir != "" {
+		if rs, err := report.ReadRunState(stateDir, runID, rep.LockHeld); err == nil {
+			rep.RunState = rs
+		}
 	}
 
 	if jsonOut {
@@ -1857,7 +1871,7 @@ func (r *runner) approveAURCmd(ctx context.Context, args []string) int {
 		Status:        "completed",
 	}
 
-	lk, err := flock.AcquireRetry(r.tendLockPath(), 150*time.Millisecond)
+	lk, err := r.acquireTendLock()
 	if err != nil {
 		out.Status = "blocked"
 		out.Error = err.Error()
