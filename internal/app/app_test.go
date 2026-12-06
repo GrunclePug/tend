@@ -140,7 +140,7 @@ exit 0`)
   exit 0
 fi
 if [ "$1" = "upgrade" ]; then
-  echo '{"schema_version":1,"upgraded":[],"auto_approved":[],"needs_approval":[{"pkgbase":"foo","names":["foo"],"old_version":"1.0-1","new_version":"1.1-1","commit":"2222222222222222222222222222222222222222","clean_bump":false}],"up_to_date":[],"failed":[]}'
+  echo '{"schema_version":1,"upgraded":[],"auto_approved":[],"needs_approval":[{"pkgbase":"foo","names":["foo"],"old_version":"1.0-1","new_version":"1.1-1","commit":"2222222222222222222222222222222222222222","clean_bump":false,"clean_bump_reason":"PKGBUILD:12: unsupported expression in header assignment"}],"up_to_date":[],"failed":[]}'
   exit 0
 fi
 exit 0`)
@@ -311,8 +311,8 @@ func TestArchFullNonInteractivePipelineOrderAndOutputs(t *testing.T) {
 	if rep.SchemaVersion != 2 || rep.Status != "completed" || rep.RunID != "job-42" || rep.OSBackend != "pacman" {
 		t.Fatalf("unexpected report header: %+v", rep)
 	}
-	if len(rep.NeedsApproval) != 1 || rep.NeedsApproval[0].PkgBase != "foo" {
-		t.Fatalf("expected 1 needs_approval for foo, got %+v", rep.NeedsApproval)
+	if len(rep.NeedsApproval) != 1 || rep.NeedsApproval[0].PkgBase != "foo" || rep.NeedsApproval[0].CleanBumpReason == "" {
+		t.Fatalf("expected 1 needs_approval for foo with clean_bump_reason, got %+v", rep.NeedsApproval)
 	}
 
 	// Verify stage ordering:

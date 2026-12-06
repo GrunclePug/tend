@@ -1019,15 +1019,16 @@ type aurlockUpgradeOut struct {
 		Commit     string   `json:"commit"`
 	} `json:"auto_approved"`
 	NeedsApproval []struct {
-		PkgBase    string        `json:"pkgbase"`
-		Names      []string      `json:"names"`
-		OldVersion string        `json:"old_version"`
-		NewVersion string        `json:"new_version"`
-		Commit     string        `json:"commit"`
-		Maintainer string        `json:"maintainer"`
-		Flags      []report.Flag `json:"flags"`
-		Notes      []string      `json:"notes"`
-		CleanBump  bool          `json:"clean_bump"`
+		PkgBase         string        `json:"pkgbase"`
+		Names           []string      `json:"names"`
+		OldVersion      string        `json:"old_version"`
+		NewVersion      string        `json:"new_version"`
+		Commit          string        `json:"commit"`
+		Maintainer      string        `json:"maintainer"`
+		Flags           []report.Flag `json:"flags"`
+		Notes           []string      `json:"notes"`
+		CleanBump       bool          `json:"clean_bump"`
+		CleanBumpReason string        `json:"clean_bump_reason"`
 	} `json:"needs_approval"`
 	UpToDate []string `json:"up_to_date"`
 	Failed   []struct {
@@ -1163,16 +1164,17 @@ func (r *runner) runAurlockStage(ctx context.Context, opts runOpts, tendBin stri
 
 	for _, na := range uRep.NeedsApproval {
 		rep.NeedsApproval = append(rep.NeedsApproval, report.AURPending{
-			PkgBase:      na.PkgBase,
-			Names:        na.Names,
-			InstalledVer: na.OldVersion,
-			AURVer:       na.NewVersion,
-			AURCommit:    na.Commit,
-			Approved:     false,
-			Maintainer:   na.Maintainer,
-			Flags:        na.Flags,
-			Notes:        na.Notes,
-			CleanBump:    na.CleanBump,
+			PkgBase:         na.PkgBase,
+			Names:           na.Names,
+			InstalledVer:    na.OldVersion,
+			AURVer:          na.NewVersion,
+			AURCommit:       na.Commit,
+			Approved:        false,
+			Maintainer:      na.Maintainer,
+			Flags:           na.Flags,
+			Notes:           na.Notes,
+			CleanBump:       na.CleanBump,
+			CleanBumpReason: na.CleanBumpReason,
 		})
 	}
 	didAuto := len(uRep.AutoApproved) > 0

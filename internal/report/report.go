@@ -66,6 +66,7 @@ type AURPending struct {
 	Flags           []Flag   `json:"flags,omitempty"`
 	Notes           []string `json:"notes,omitempty"`
 	CleanBump       bool     `json:"clean_bump"`
+	CleanBumpReason string   `json:"clean_bump_reason,omitempty"`
 }
 
 type PackageUpdate struct {
