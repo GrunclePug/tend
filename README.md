@@ -12,17 +12,17 @@ A configurable multi-distro system update workflow manager for Arch Linux, Debia
 * **Zero-config by default**: with no `config.toml`, runs only `pacman` or `apt-get` upgrades and OS health advisories (`.pacnew`/`.dpkg-dist`/`.ucf-dist`, `checkrebuild`, kernel reboot checks) with no personal defaults hardcoded.
 * **Configurable user updaters**: define ordered `[[step]]` entries anchored after `packages` or `aur` using explicit argv arrays (never `sh -c`), automatic skipping when a tool is not installed, optional `required` and `interactive` flags, and bounded timeouts in unattended mode.
 * **Watched service restarts**: configure `[[service]]` entries with custom drift-check commands and exact `/proc/self/cgroup` self-restart refusal, prompted interactively at the end of a run or invoked explicitly via `tend restart <name>`.
-* **Optional dotfiles, `arcus`, and AUR integration**: fast-forward dotfiles sync with deterministic 6-column `aurlock` approval merging (derived automatically from `~/.config/aurlock/approved`), `arcus apply` / `-plan-hash` support, and `aurlock` (unattended or interactive) plus `yay`/`paru` (interactive only).
+* **Optional dotfiles, `arcus`, and AUR integration**: fast-forward dotfiles sync with deterministic 6-column `aurlock` approval merging (derived automatically from `~/.config/aurlock/approved`), `arcus apply` / `--plan-hash` support, and `aurlock` (unattended or interactive) plus `yay`/`paru` (interactive only).
 * **Scoped root boundary**: `tend exec-system` runs ahead of config loading, scrubs its environment, parses strict positional arguments, and only executes fixed OS package operations — never user commands from `config.toml`.
 * **Disconnect-safe unattended runs**: absorbs `SIGHUP`/`SIGPIPE` in `--non-interactive`/`--json` mode, isolates transactions from SSH drops, and persists atomic run state under `~/.local/state/tend/runs/`.
-* **Single static binary**: pure Go (`CGO_ENABLED=0`) with one runtime dependency (`github.com/BurntSushi/toml`).
+* **Single static binary**: pure Go (`CGO_ENABLED=0`) with TOML configuration and shared OS helpers from `github.com/grunclepug/rig`.
 
 ## Installation
 
 ### Requirements
 
 * Arch Linux, Debian 13, Ubuntu 24.04, or Ubuntu 26.04 with `sudo`
-* To build from source: Go 1.27.3 or newer and Make
+* To build from source: Go 1.27.4 or newer and Make
 
 ### Download
 
@@ -53,6 +53,7 @@ Standalone installs at `/usr/local/bin/tend` can update in place with `tend upda
 ## Usage
 
 ```sh
+tend run --help                             # show flags for a subcommand
 tend                                        # interactive run of the configured workflow
 tend --skip packages                        # skip OS package upgrades
 tend --only rustup,flatpak                  # run specific stages or configured steps
@@ -68,7 +69,7 @@ tend version                                # print version and exit
 
 ### Configuration
 
-`tend` reads `~/.config/tend/config.toml` (honoring `XDG_CONFIG_HOME`) once at startup before any dotfiles pull. Unknown keys are rejected. Every key is optional:
+`tend` reads `~/.config/tend/config.toml` (or `$XDG_CONFIG_HOME/tend/config.toml` when set to an absolute path) once at startup before any dotfiles pull. Run state defaults to `~/.local/state/tend` and follows an absolute `XDG_STATE_HOME`. Unknown keys are rejected. Every key is optional:
 
 ```toml
 packages = true              # Arch pacman / Debian & Ubuntu apt-get (default: true)

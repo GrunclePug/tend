@@ -1,5 +1,5 @@
 APP      = tend
-VERSION  = 0.3.0
+VERSION  = 0.3.1
 PREFIX  ?= /usr/local
 
 GO       = go

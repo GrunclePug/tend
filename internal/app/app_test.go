@@ -4,17 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
-	"github.com/grunclepug/tend/internal/lock"
+	"github.com/grunclepug/rig/flock"
+	"github.com/grunclepug/rig/teststub"
+
 	"github.com/grunclepug/tend/internal/report"
 )
 
@@ -23,11 +23,10 @@ const testApprovedRel = "modules/aurlock/approved"
 type fakeFixture struct {
 	t         *testing.T
 	base      string
-	binDir    string
+	stubs     *teststub.Env
 	homeDir   string
 	remoteDir string
 	dotDir    string
-	logFile   string
 	headSHA   string
 	tendBin   string
 }
@@ -35,12 +34,11 @@ type fakeFixture struct {
 func newFakeFixture(t *testing.T, backend string, writeFullConfig bool) *fakeFixture {
 	t.Helper()
 	base := t.TempDir()
-	binDir := filepath.Join(base, "bin")
+	stubs := teststub.New(t)
 	homeDir := filepath.Join(base, "home")
 	remoteDir := filepath.Join(base, "remote.git")
 	dotDir := filepath.Join(base, "dot")
-	logFile := filepath.Join(base, "calls.log")
-	for _, d := range []string{binDir, filepath.Join(homeDir, ".config", "aurlock"), filepath.Join(homeDir, ".config", "tend"), remoteDir} {
+	for _, d := range []string{filepath.Join(homeDir, ".config", "aurlock"), filepath.Join(homeDir, ".config", "tend"), remoteDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -79,11 +77,10 @@ func newFakeFixture(t *testing.T, backend string, writeFullConfig bool) *fakeFix
 	f := &fakeFixture{
 		t:         t,
 		base:      base,
-		binDir:    binDir,
+		stubs:     stubs,
 		homeDir:   homeDir,
 		remoteDir: remoteDir,
 		dotDir:    dotDir,
-		logFile:   logFile,
 		headSHA:   headSHA,
 		tendBin:   BinPathUsr,
 	}
@@ -115,37 +112,30 @@ restart = ["myapp", "service", "restart"]
 `)
 	}
 
-	realGit, err := exec.LookPath("git")
-	if err != nil {
-		t.Fatal("git required for tests")
-	}
-	f.writeBin("git", `exec `+realGit+` "$@"`)
-	f.writeBin("uname", `echo "6.18.0-arch1-1"`)
-	f.writeBin("sudo", `echo "sudo $*" >> `+logFile+`
-for a in "$@"; do
+	stubs.PassThrough("git")
+	f.stubs.Write("uname", `echo "6.18.0-arch1-1"`)
+	f.stubs.WriteLogged("sudo", `for a in "$@"; do
   if [ "$a" = "probe" ] || [ "$a" = ".probe" ]; then
     echo "ok"
     exit 0
   fi
 done
 exit 0`)
-	f.writeBin("rustup", `echo "rustup $*" >> `+logFile+`; exit 0`)
-	f.writeBin("tool-a", `echo "tool-a $*" >> `+logFile+`; exit 0`)
-	f.writeBin("post-tool", `echo "post-tool $*" >> `+logFile+`; exit 0`)
-	f.writeBin("myapp-stale", `exit 0`)
-	f.writeBin("myapp", `echo "myapp $*" >> `+logFile+`; exit 0`)
-	f.writeBin("arcus", `echo "arcus $*" >> `+logFile+`
-if [ "$1" = "apply" ] && [ "$2" = "-n" ]; then
+	f.stubs.WriteLogged("rustup", `exit 0`)
+	f.stubs.WriteLogged("tool-a", `exit 0`)
+	f.stubs.WriteLogged("post-tool", `exit 0`)
+	f.stubs.Write("myapp-stale", `exit 0`)
+	f.stubs.WriteLogged("myapp", `exit 0`)
+	f.stubs.WriteLogged("arcus", `if [ "$1" = "apply" ] && [ "$2" = "-n" ]; then
   echo '{"plan_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","requires_interactive":false,"steps":[]}'
   exit 0
 fi
 exit 0`)
 
 	if backend == "pacman" {
-		f.writeBin("pacman", `echo "pacman $*" >> `+logFile+`; if [ "$1" = "-Qu" ]; then exit 1; fi; exit 0`)
-		f.writeBin("checkupdates", `printf 'ripgrep 14.1.0-1 -> 14.1.1-1\n'`)
-		f.writeBin("aurlock", `echo "aurlock $*" >> `+logFile+`
-if [ "$1" = "outdated" ]; then
+		f.stubs.WriteLogged("pacman", `if [ "$1" = "-Qu" ]; then exit 1; fi; exit 0`)
+		f.stubs.Write("checkupdates", `printf 'ripgrep 14.1.0-1 -> 14.1.1-1\n'`)
+		f.stubs.WriteLogged("aurlock", `if [ "$1" = "outdated" ]; then
   echo '{"schema_version":1,"packages":[{"pkgbase":"foo","names":["foo"],"installed_version":"1.0-1","aur_version":"1.1-1","installed_commit":"1111111111111111111111111111111111111111","aur_commit":"2222222222222222222222222222222222222222","approved":false,"clean_bump":true}]}'
   exit 0
 fi
@@ -155,14 +145,13 @@ if [ "$1" = "upgrade" ]; then
 fi
 exit 0`)
 	} else {
-		f.writeBin("apt-get", `echo "apt-get $*" >> `+logFile+`
-if [ "$1" = "-s" ]; then
+		f.stubs.WriteLogged("apt-get", `if [ "$1" = "-s" ]; then
   echo 'Inst curl [8.10.0-1] (8.10.1-1 Debian:13/stable [amd64])'
 fi
 exit 0`)
 	}
 
-	t.Setenv("PATH", binDir)
+	stubs.IsolatePATH()
 	t.Setenv("HOME", homeDir)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(homeDir, ".config"))
 	t.Setenv("XDG_STATE_HOME", filepath.Join(homeDir, ".local", "state"))
@@ -173,14 +162,6 @@ func (f *fakeFixture) writeConfig(tomlBody string) {
 	f.t.Helper()
 	p := filepath.Join(f.homeDir, ".config", "tend", "config.toml")
 	if err := os.WriteFile(p, []byte(tomlBody), 0o644); err != nil {
-		f.t.Fatal(err)
-	}
-}
-
-func (f *fakeFixture) writeBin(name, body string) {
-	f.t.Helper()
-	p := filepath.Join(f.binDir, name)
-	if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
 		f.t.Fatal(err)
 	}
 }
@@ -202,8 +183,69 @@ func (f *fakeFixture) run(args ...string) (int, string, string) {
 }
 
 func (f *fakeFixture) calls() string {
-	data, _ := os.ReadFile(f.logFile)
-	return string(data)
+	return strings.Join(f.stubs.Calls(), "\n")
+}
+
+func TestSubcommandHelp(t *testing.T) {
+	for _, tt := range []struct {
+		cmd      string
+		flag     string
+		operands string
+	}{
+		{cmd: "run", flag: "--non-interactive"},
+		{cmd: "check", flag: "--rescan"},
+		{cmd: "diff-aur", flag: "--max-bytes", operands: "<pkgbase> <commit>"},
+		{cmd: "advise-aur", flag: "--json", operands: "<pkgbase> <commit>"},
+		{cmd: "approve-aur", flag: "--install", operands: "<pkgbase> <commit>"},
+		{cmd: "restart", flag: "--json", operands: "<service>"},
+		{cmd: "update", flag: "-n"},
+	} {
+		t.Run(tt.cmd, func(t *testing.T) {
+			var out, stderr bytes.Buffer
+			code := Run(context.Background(), Env{
+				Args:   []string{tt.cmd, "--help"},
+				Stdout: &out,
+				Stderr: &stderr,
+				Getenv: func(key string) string {
+					t.Fatalf("help unexpectedly read %s", key)
+					return ""
+				},
+			})
+			if code != exitOK || stderr.Len() != 0 {
+				t.Fatalf("exit=%d, stderr=%q", code, stderr.String())
+			}
+			usage := out.String()
+			if !strings.HasPrefix(usage, "usage: tend "+tt.cmd+" ") ||
+				!strings.Contains(usage, tt.flag) || !strings.Contains(usage, tt.operands) {
+				t.Fatalf("unexpected usage:\n%s", usage)
+			}
+		})
+	}
+}
+
+func TestRunIgnoresRelativeXDGPaths(t *testing.T) {
+	f := newFakeFixture(t, "pacman", false)
+	t.Chdir(t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", "relative-config")
+	t.Setenv("XDG_STATE_HOME", "relative-state")
+	f.writeConfig(`
+[[step]]
+name = "fixture-step"
+run = ["fixture-step"]
+`)
+	f.stubs.WriteLogged("fixture-step", "exit 0")
+
+	code, stdout, stderr := f.run("run", "--only", "fixture-step", "--run-id", "xdg-fallback")
+	if code != exitOK || !strings.Contains(f.calls(), "fixture-step") {
+		t.Fatalf("exit=%d, stdout=%q, stderr=%q, calls=%q", code, stdout, stderr, f.calls())
+	}
+	statePath := filepath.Join(f.homeDir, ".local", "state", "tend", "runs", "xdg-fallback.json")
+	if _, err := os.Stat(statePath); err != nil {
+		t.Fatalf("reading saved run under HOME: %v", err)
+	}
+	if _, err := os.Stat("relative-state"); !os.IsNotExist(err) {
+		t.Fatalf("relative state path should be unused, got %v", err)
+	}
 }
 
 func TestZeroConfigRunsPackagesAndChecksOnly(t *testing.T) {
@@ -257,7 +299,7 @@ func TestArchFullNonInteractivePipelineOrderAndOutputs(t *testing.T) {
 	idxPac := strings.Index(calls, "-op pacman-upgrade")
 	idxRust := strings.Index(calls, "rustup update stable")
 	idxToolA := strings.Index(calls, "tool-a update")
-	idxArcus := strings.Index(calls, "arcus apply -n -json")
+	idxArcus := strings.Index(calls, "arcus apply -n --json")
 	idxAURProbe := strings.Index(calls, "-k -n /usr/bin/tend exec-system -proto 1 -op pacman-install-aur -- .probe")
 	idxAurlock := strings.Index(calls, "aurlock upgrade --json --non-interactive --tend-bin /usr/bin/tend")
 	idxPostTool := strings.Index(calls, "post-tool sync")
@@ -322,8 +364,7 @@ func TestFlagFeatureGuards(t *testing.T) {
 
 func TestPackagesFailureSkipsStepsArcusAURButRunsPushAndChecks(t *testing.T) {
 	f := newFakeFixture(t, "pacman", true)
-	f.writeBin("sudo", `echo "sudo $*" >> `+f.logFile+`
-for a in "$@"; do
+	f.stubs.WriteLogged("sudo", `for a in "$@"; do
   if [ "$a" = "probe" ]; then echo "ok"; exit 0; fi
   if [ "$a" = "pacman-upgrade" ]; then
     echo "pacman failed" >&2
@@ -359,7 +400,7 @@ exit 0`)
 
 func TestSkipPackagesBlocksAURWhenPacmanQuNonEmptyAndAurlockAliasWorks(t *testing.T) {
 	f := newFakeFixture(t, "pacman", true)
-	f.writeBin("pacman", `if [ "$1" = "-Qu" ]; then echo "glibc 2.40-1 -> 2.41-1"; exit 0; fi; exit 0`)
+	f.stubs.Write("pacman", `if [ "$1" = "-Qu" ]; then echo "glibc 2.40-1 -> 2.41-1"; exit 0; fi; exit 0`)
 
 	code, stdout, _ := f.run("run", "--non-interactive", "--json", "--skip", "packages", "--dot-rev", f.headSHA)
 	if code != 0 {
@@ -394,7 +435,7 @@ func TestSkipPackagesBlocksAURWhenPacmanQuNonEmptyAndAurlockAliasWorks(t *testin
 func TestYaySkippedInNonInteractiveMode(t *testing.T) {
 	f := newFakeFixture(t, "pacman", false)
 	f.writeConfig("aur = \"yay\"\n")
-	f.writeBin("yay", `echo "yay $*" >> `+f.logFile+`; exit 0`)
+	f.stubs.WriteLogged("yay", `exit 0`)
 
 	code, stdout, _ := f.run("run", "--non-interactive", "--json")
 	if code != 0 {
@@ -414,8 +455,7 @@ func TestYaySkippedInNonInteractiveMode(t *testing.T) {
 
 func TestArcusPlanHashMismatchBecomesNeedsReview(t *testing.T) {
 	f := newFakeFixture(t, "apt", true)
-	f.writeBin("arcus", `echo "arcus $*" >> `+f.logFile+`
-if [ "$1" = "apply" ] && [ "$2" = "-n" ]; then
+	f.stubs.WriteLogged("arcus", `if [ "$1" = "apply" ] && [ "$2" = "-n" ]; then
   echo '{"plan_hash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","requires_interactive":false,"steps":[{"stage_name":"files","description":"deploy"}]}'
   exit 0
 fi
@@ -436,8 +476,8 @@ exit 0`)
 	if arcusOutcome != report.OutcomeNeedsReview {
 		t.Fatalf("arcus outcome = %s, want needs_review", arcusOutcome)
 	}
-	if strings.Contains(f.calls(), "-non-interactive") {
-		t.Fatalf("arcus apply -non-interactive should NOT run on plan-hash mismatch:\n%s", f.calls())
+	if strings.Contains(f.calls(), "arcus apply --non-interactive") {
+		t.Fatalf("arcus apply --non-interactive should NOT run on plan-hash mismatch:\n%s", f.calls())
 	}
 }
 
@@ -445,16 +485,16 @@ func TestApproveAURPartialUpgradeGuardAndPushWhenSudoMissing(t *testing.T) {
 	f := newFakeFixture(t, "pacman", true)
 	commit := "2222222222222222222222222222222222222222"
 
-	f.writeBin("pacman", `if [ "$1" = "-Qu" ]; then echo "linux 6.18-1 -> 6.19-1"; exit 0; fi; exit 0`)
+	f.stubs.Write("pacman", `if [ "$1" = "-Qu" ]; then echo "linux 6.18-1 -> 6.19-1"; exit 0; fi; exit 0`)
 	code, stdout, _ := f.run("approve-aur", "--install", "--json", "--", "foo", commit)
 	if code == 0 || !strings.Contains(stdout, `"status": "blocked"`) {
 		t.Fatalf("expected blocked on pacman -Qu, got code=%d out=%s", code, stdout)
 	}
 
-	f.writeBin("pacman", `if [ "$1" = "-Qu" ]; then exit 1; fi; exit 0`)
-	f.writeBin("sudo", `echo "sudo: a password is required" >&2; exit 1`)
+	f.stubs.Write("pacman", `if [ "$1" = "-Qu" ]; then exit 1; fi; exit 0`)
+	f.stubs.Write("sudo", `echo "sudo: a password is required" >&2; exit 1`)
 	apFile := filepath.Join(f.dotDir, filepath.FromSlash(testApprovedRel))
-	f.writeBin("aurlock", `if [ "$1" = "approve" ]; then
+	f.stubs.Write("aurlock", `if [ "$1" = "approve" ]; then
   echo "foo 2222222222222222222222222222222222222222 1.1-1 alice 2026-02-01 offline" > `+apFile+`
   echo '{"schema_version":1,"pkgbase":"foo","commit":"2222222222222222222222222222222222222222"}'
   exit 0
@@ -527,8 +567,8 @@ name = "req-fail"
 run = ["req-fail"]
 required = true
 `)
-	f.writeBin("opt-warn", `echo "minor issue" >&2; exit 1`)
-	f.writeBin("req-fail", `echo "boom" >&2; exit 1`)
+	f.stubs.Write("opt-warn", `echo "minor issue" >&2; exit 1`)
+	f.stubs.Write("req-fail", `echo "boom" >&2; exit 1`)
 
 	code, stdout, _ := f.run("run", "--non-interactive", "--json")
 	if code == 0 {
@@ -551,28 +591,6 @@ run = ["opt-warn"]
 		t.Fatalf("expected exit 0 when only optional step warns: %d %s", code2, stdout2)
 	}
 }
-
-type epipeWriter struct{}
-
-func (epipeWriter) Write([]byte) (int, error) {
-	return 0, syscall.EPIPE
-}
-
-func TestSafeWriterAbsorbsEPIPE(t *testing.T) {
-	sw := newSafeWriter(epipeWriter{})
-	if n, err := sw.Write([]byte("hello")); err != nil || n != 5 {
-		t.Fatalf("expected EPIPE absorbed, got n=%d err=%v", n, err)
-	}
-	errOther := errors.New("disk full")
-	sw2 := newSafeWriter(errWriter{errOther})
-	if _, err := sw2.Write([]byte("x")); !errors.Is(err, errOther) {
-		t.Fatalf("expected disk full error, got %v", err)
-	}
-}
-
-type errWriter struct{ err error }
-
-func (e errWriter) Write([]byte) (int, error) { return 0, e.err }
 
 func TestRunCapturedIgnoresWaitDelayOnExitZero(t *testing.T) {
 	r := &runner{waitDelay: 150 * time.Millisecond}
@@ -626,7 +644,7 @@ func TestCheckRescanFlagAndHumanOutput(t *testing.T) {
 	if err := os.WriteFile(modeFile, []byte("foreign\tpkg-a\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	f.writeBin("checkrebuild", "#!/bin/sh\necho x >> "+countFile+"\nwhile IFS= read -r line; do printf '%s\\n' \"$line\"; done < "+modeFile+"\n")
+	f.stubs.Write("checkrebuild", "#!/bin/sh\necho x >> "+countFile+"\nwhile IFS= read -r line; do printf '%s\\n' \"$line\"; done < "+modeFile+"\n")
 
 	runCheck := func(args ...string) (int, string, string) {
 		var out, errBuf bytes.Buffer
@@ -671,7 +689,7 @@ func TestCheckRescanFlagAndHumanOutput(t *testing.T) {
 
 	// 3. When tend.lock is held, --rescan respects the safety skip and reports it in JSON & human output.
 	tendLock := filepath.Join(f.homeDir, ".local", "state", "tend", "tend.lock")
-	lk, err := lock.Acquire(tendLock)
+	lk, err := flock.Acquire(tendLock)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -734,12 +752,12 @@ func TestRunApplySafeArcusAndStageCheckpoints(t *testing.T) {
 	arcusModeFile := filepath.Join(t.TempDir(), "arcus-mode")
 	_ = os.WriteFile(arcusModeFile, []byte("ok"), 0o644)
 
-	f.writeBin("arcus", fmt.Sprintf(`echo "$@" >> %q
-if [ "$1" = "apply" ] && [ "$2" = "-n" ] && [ "$3" = "-json" ]; then
+	f.stubs.Write("arcus", fmt.Sprintf(`echo "$@" >> %q
+if [ "$1" = "apply" ] && [ "$2" = "-n" ] && [ "$3" = "--json" ]; then
   printf '{"plan_hash":"%s","requires_interactive":false,"steps":[{"stage":8,"stage_name":"system setup","description":"update foo"}]}'
   exit 0
 fi
-if [ "$1" = "apply" ] && [ "$2" = "-non-interactive" ] && [ "$3" = "-safe-dot-rev" ]; then
+if [ "$1" = "apply" ] && [ "$2" = "--non-interactive" ] && [ "$3" = "--safe-dot-rev" ]; then
   read mode < %q
   if [ "$mode" = "needs_review" ]; then
     echo "needs review (plan_hash=%s): removes packages (foo)" >&2
@@ -767,8 +785,8 @@ exit 0`, arcusArgsFile, strings.Repeat("a", 64), arcusModeFile, strings.Repeat("
 		t.Fatalf("expected arcus stage OK, got %+v", rep.Stages)
 	}
 	argsRaw, _ := os.ReadFile(arcusArgsFile)
-	if !strings.Contains(string(argsRaw), "apply -non-interactive -safe-dot-rev "+f.headSHA) {
-		t.Fatalf("expected -safe-dot-rev %s in arcus args, got:\n%s", f.headSHA, string(argsRaw))
+	if !strings.Contains(string(argsRaw), "apply --non-interactive --safe-dot-rev "+f.headSHA) {
+		t.Fatalf("expected --safe-dot-rev %s in arcus args, got:\n%s", f.headSHA, string(argsRaw))
 	}
 	// Verify per-stage run state persisted on disk.
 	saved, err := report.ReadRunState(filepath.Join(f.homeDir, ".local", "state", "tend"), "safe-run-1", false)

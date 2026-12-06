@@ -2,28 +2,21 @@ package osbackend
 
 import (
 	"context"
-	"os"
-	"path/filepath"
 	"testing"
+
+	"github.com/grunclepug/rig/teststub"
 
 	"github.com/grunclepug/tend/internal/config"
 )
 
-func writeFakeBin(t *testing.T, dir, name, script string) {
-	t.Helper()
-	p := filepath.Join(dir, name)
-	if err := os.WriteFile(p, []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func TestCheckPackagesAndGenericServices(t *testing.T) {
 	ctx := context.Background()
-	binDir := t.TempDir()
-	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+	stubs := teststub.New(t)
+	stubs.PassThrough("cat")
+	stubs.IsolatePATH()
 
 	// Fake checkupdates (Arch).
-	writeFakeBin(t, binDir, "checkupdates", `printf 'linux 6.18.1-1 -> 6.18.2-1\nripgrep 14.1.0-1 -> 14.1.1-1\n'`)
+	stubs.Write("checkupdates", `printf 'linux 6.18.1-1 -> 6.18.2-1\nripgrep 14.1.0-1 -> 14.1.1-1\n'`)
 	pkgs, err := CheckPackages(ctx, BackendPacman, t.TempDir())
 	if err != nil {
 		t.Fatalf("CheckPackages pacman: %v", err)
@@ -33,7 +26,7 @@ func TestCheckPackagesAndGenericServices(t *testing.T) {
 	}
 
 	// Fake apt-get -s upgrade --with-new-pkgs (Debian/Ubuntu).
-	writeFakeBin(t, binDir, "apt-get", `cat <<'EOF'
+	stubs.Write("apt-get", `cat <<'EOF'
 Reading package lists...
 Inst linux-image-6.12.0-amd64 [6.12.0-1] (6.12.0-2 Debian:13/stable [amd64])
 Inst curl [8.10.0-1] (8.10.1-1 Debian:13/stable [amd64])
@@ -47,10 +40,10 @@ EOF`)
 	}
 
 	// Generic [[service]] checks: exit 0 = clean, exit 1 = pending, exit 2 = ignored error.
-	writeFakeBin(t, binDir, "svc-current", `exit 0`)
-	writeFakeBin(t, binDir, "svc-ver-stale", `printf '0.1.12 -> 0.1.13\n'; exit 1`)
-	writeFakeBin(t, binDir, "svc-reason-stale", `printf 'binary replaced on disk\n'; exit 1`)
-	writeFakeBin(t, binDir, "svc-broken", `exit 2`)
+	stubs.Write("svc-current", `exit 0`)
+	stubs.Write("svc-ver-stale", `printf '0.1.12 -> 0.1.13\n'; exit 1`)
+	stubs.Write("svc-reason-stale", `printf 'binary replaced on disk\n'; exit 1`)
+	stubs.Write("svc-broken", `exit 2`)
 
 	pending := CheckServices(ctx, []config.Service{
 		{Name: "ok", Unit: "ok.service", Check: []string{"svc-current"}},

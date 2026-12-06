@@ -26,13 +26,13 @@ func TestParseArgsStrict(t *testing.T) {
 		{[]string{"-proto", "1", "-op", "pacman-install-aur", "--", "foo/foo-1.0-1-x86_64.pkg.tar.zst"}, "pacman-install-aur", []string{"foo/foo-1.0-1-x86_64.pkg.tar.zst"}},
 	}
 	for _, tc := range good {
-		got, err := ParseArgs(tc.args)
+		got, err := systemArgs.Parse(tc.args)
 		if err != nil {
-			t.Errorf("ParseArgs(%v) unexpected err: %v", tc.args, err)
+			t.Errorf("systemArgs.Parse(%v) unexpected err: %v", tc.args, err)
 			continue
 		}
 		if got.Op != tc.op || !reflect.DeepEqual(got.Operands, tc.ops) {
-			t.Errorf("ParseArgs(%v) = %+v, want op=%s ops=%v", tc.args, got, tc.op, tc.ops)
+			t.Errorf("systemArgs.Parse(%v) = %+v, want op=%s ops=%v", tc.args, got, tc.op, tc.ops)
 		}
 	}
 
@@ -52,8 +52,8 @@ func TestParseArgsStrict(t *testing.T) {
 		{"-proto", "1", "-op", "unknown"},
 	}
 	for _, args := range bad {
-		if got, err := ParseArgs(args); err == nil {
-			t.Errorf("ParseArgs(%v) succeeded with %+v, want error", args, got)
+		if got, err := systemArgs.Parse(args); err == nil {
+			t.Errorf("systemArgs.Parse(%v) succeeded with %+v, want error", args, got)
 		}
 	}
 }

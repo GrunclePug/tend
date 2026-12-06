@@ -18,7 +18,13 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"text/tabwriter"
 	"time"
+
+	"github.com/grunclepug/rig/tty"
+	"github.com/grunclepug/rig/xdg"
+
+	"github.com/grunclepug/tend/internal/config"
 )
 
 const (
@@ -44,42 +50,12 @@ type Env struct {
 }
 
 type runner struct {
-	env       Env
-	stdout    *safeWriter
-	stderr    *safeWriter
-	waitDelay time.Duration
-}
-
-// safeWriter absorbs EPIPE / ECONNRESET so an SSH disconnect never aborts a
-// non-interactive tend run mid-transaction.
-type safeWriter struct {
-	mu     sync.Mutex
-	w      io.Writer
-	broken bool
-}
-
-func newSafeWriter(w io.Writer) *safeWriter {
-	if w == nil {
-		w = io.Discard
-	}
-	return &safeWriter{w: w}
-}
-
-func (sw *safeWriter) Write(p []byte) (int, error) {
-	sw.mu.Lock()
-	defer sw.mu.Unlock()
-	if sw.broken {
-		return len(p), nil
-	}
-	n, err := sw.w.Write(p)
-	if err != nil {
-		if errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, os.ErrClosed) {
-			sw.broken = true
-			return len(p), nil
-		}
-		return n, err
-	}
-	return n, nil
+	env        Env
+	stdout     *tty.SafeWriter
+	stderr     *tty.SafeWriter
+	configHome string
+	stateHome  string
+	waitDelay  time.Duration
 }
 
 // Run dispatches a tend CLI invocation and returns the process exit code.
@@ -98,8 +74,8 @@ func Run(ctx context.Context, env Env) int {
 	}
 	r := &runner{
 		env:    env,
-		stdout: newSafeWriter(env.Stdout),
-		stderr: newSafeWriter(env.Stderr),
+		stdout: tty.NewSafeWriter(env.Stdout),
+		stderr: tty.NewSafeWriter(env.Stderr),
 	}
 
 	args := env.Args
@@ -125,20 +101,20 @@ func Run(ctx context.Context, env Env) int {
 		fmt.Fprintf(r.stdout, "tend %s\n", env.Version)
 		return exitOK
 	case "help", "-h", "--help":
-		r.printUsage()
+		printUsage(r.stdout)
 		return exitOK
 	default:
 		if strings.HasPrefix(args[0], "-") {
 			return r.runCmd(ctx, args)
 		}
 		fmt.Fprintf(r.stderr, "tend: unknown command %q\n", args[0])
-		r.printUsage()
+		printUsage(r.stderr)
 		return exitFail
 	}
 }
 
-func (r *runner) printUsage() {
-	fmt.Fprint(r.stderr, `usage: tend [command] [flags]
+func printUsage(w io.Writer) {
+	fmt.Fprint(w, `usage: tend [command] [flags]
 
 commands:
   run          run the configured multi-stage system update (default)
@@ -150,6 +126,30 @@ commands:
   update       checksum-verified self-update of standalone /usr/local/bin/tend
   version      print tend version
 `)
+}
+
+func newCommandFlags(name string) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	return fs
+}
+
+func (r *runner) commandHelp(fs *flag.FlagSet, operands string) int {
+	fmt.Fprintf(r.stdout, "usage: tend %s [flags]%s\n\n", fs.Name(), operands)
+	w := tabwriter.NewWriter(r.stdout, 0, 0, 2, ' ', 0)
+	fs.VisitAll(func(f *flag.Flag) {
+		value, description := flag.UnquoteUsage(f)
+		name := "-" + f.Name
+		if len(f.Name) > 1 {
+			name = "-" + name
+		}
+		if value != "" {
+			name += " " + value
+		}
+		fmt.Fprintf(w, "  %s\t%s\n", name, description)
+	})
+	_ = w.Flush()
+	return exitOK
 }
 
 func (r *runner) homeDir() string {
@@ -165,22 +165,27 @@ func (r *runner) homeDir() string {
 	return h
 }
 
-func (r *runner) xdgConfig() string {
-	if c := r.env.Getenv("XDG_CONFIG_HOME"); c != "" {
-		return c
-	}
-	return filepath.Join(r.homeDir(), ".config")
+func (r *runner) xdg() xdg.Resolver {
+	return xdg.Resolver{Getenv: r.env.Getenv, Home: r.homeDir()}
 }
 
-func (r *runner) xdgState() string {
-	if s := r.env.Getenv("XDG_STATE_HOME"); s != "" {
-		return s
+func (r *runner) loadConfig() (config.Config, error) {
+	configHome, err := r.xdg().ConfigHome()
+	if err != nil {
+		return config.Config{}, err
 	}
-	return filepath.Join(r.homeDir(), ".local", "state")
+	r.configHome = configHome
+	return config.Load(r.homeDir(), configHome)
+}
+
+func (r *runner) resolveStateHome() error {
+	var err error
+	r.stateHome, err = r.xdg().StateHome()
+	return err
 }
 
 func (r *runner) tendStateDir() string {
-	return filepath.Join(r.xdgState(), "tend")
+	return filepath.Join(r.stateHome, "tend")
 }
 
 func (r *runner) tendLockPath() string {
@@ -188,7 +193,7 @@ func (r *runner) tendLockPath() string {
 }
 
 func (r *runner) arcusLockPath() string {
-	return filepath.Join(r.xdgState(), "arcus", ".lock")
+	return filepath.Join(r.stateHome, "arcus", ".lock")
 }
 
 func (r *runner) hostname() string {
@@ -237,29 +242,6 @@ var (
 	validCommitRe  = regexp.MustCompile(`^[0-9a-f]{40}$`)
 	validPlanHash  = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
-
-// parseFlexible parses flags appearing before OR after positional arguments,
-// stopping flag scanning at "--".
-func parseFlexible(fs *flag.FlagSet, args []string) ([]string, error) {
-	var pos []string
-	cur := args
-	for len(cur) > 0 {
-		if err := fs.Parse(cur); err != nil {
-			return nil, err
-		}
-		rest := fs.Args()
-		if len(rest) == 0 {
-			break
-		}
-		if len(cur)-len(rest) > 0 && cur[len(cur)-len(rest)-1] == "--" {
-			pos = append(pos, rest...)
-			break
-		}
-		pos = append(pos, rest[0])
-		cur = rest[1:]
-	}
-	return pos, nil
-}
 
 // runTTY executes a command attached directly to the user's terminal for
 // interactive sessions. Never attaches a cancellable context so Ctrl-C or

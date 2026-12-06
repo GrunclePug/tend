@@ -19,8 +19,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/grunclepug/rig/flock"
+
 	"github.com/grunclepug/tend/internal/config"
-	"github.com/grunclepug/tend/internal/lock"
 	"github.com/grunclepug/tend/internal/report"
 )
 
@@ -101,7 +102,7 @@ func checkPacmanUpdates(ctx context.Context, stateDir string) ([]report.PackageU
 	}
 	extraEnv := []string{"LC_ALL=C"}
 	if stateDir != "" {
-		lk, err := lock.AcquireContext(ctx, filepath.Join(stateDir, "checkupdates.lock"))
+		lk, err := flock.AcquireContext(ctx, filepath.Join(stateDir, "checkupdates.lock"))
 		if err != nil {
 			return nil, fmt.Errorf("checkupdates lock: %w", err)
 		}

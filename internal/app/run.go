@@ -7,7 +7,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"os/exec"
 	"runtime"
 	"slices"
@@ -16,9 +15,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/grunclepug/rig/flexflag"
+	"github.com/grunclepug/rig/flock"
+
 	"github.com/grunclepug/tend/internal/config"
 	"github.com/grunclepug/tend/internal/dotgit"
-	"github.com/grunclepug/tend/internal/lock"
 	"github.com/grunclepug/tend/internal/osbackend"
 	"github.com/grunclepug/tend/internal/report"
 )
@@ -72,20 +73,21 @@ func parseStageList(raw string, cfg config.Config) (map[string]bool, error) {
 }
 
 func (r *runner) runCmd(ctx context.Context, args []string) int {
-	fs := flag.NewFlagSet("run", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newCommandFlags("run")
 	var onlyRaw, skipRaw string
 	var opts runOpts
-	fs.StringVar(&onlyRaw, "only", "", "")
-	fs.StringVar(&skipRaw, "skip", "", "")
-	fs.StringVar(&opts.dotRev, "dot-rev", "", "")
-	fs.StringVar(&opts.planHash, "plan-hash", "", "")
-	fs.StringVar(&opts.runID, "run-id", "", "")
-	fs.BoolVar(&opts.approveClean, "approve-clean", false, "")
-	fs.BoolVar(&opts.applySafeArcus, "apply-safe-arcus", false, "")
-	fs.BoolVar(&opts.jsonOut, "json", false, "")
-	fs.BoolVar(&opts.nonInteractive, "non-interactive", false, "")
-	if err := fs.Parse(args); err != nil {
+	fs.StringVar(&onlyRaw, "only", "", "Run only the specified comma-separated stages or steps")
+	fs.StringVar(&skipRaw, "skip", "", "Skip the specified comma-separated stages or steps")
+	fs.StringVar(&opts.dotRev, "dot-rev", "", "Require this dotfiles commit for unattended runs")
+	fs.StringVar(&opts.planHash, "plan-hash", "", "Apply the reviewed arcus plan with this SHA-256 hash")
+	fs.StringVar(&opts.runID, "run-id", "", "Use this ID for the saved run report")
+	fs.BoolVar(&opts.approveClean, "approve-clean", false, "Approve eligible clean AUR updates")
+	fs.BoolVar(&opts.applySafeArcus, "apply-safe-arcus", false, "Apply arcus changes eligible for unattended mode")
+	fs.BoolVar(&opts.jsonOut, "json", false, "Write the result as JSON")
+	fs.BoolVar(&opts.nonInteractive, "non-interactive", false, "Run without prompts")
+	if err := fs.Parse(args); errors.Is(err, flag.ErrHelp) {
+		return r.commandHelp(fs, "")
+	} else if err != nil {
 		return r.emitRunError(opts.jsonOut, fmt.Errorf("run: %w", err))
 	}
 	if fs.NArg() > 0 {
@@ -101,7 +103,7 @@ func (r *runner) runCmd(ctx context.Context, args []string) int {
 
 	// Load configuration once before any dotfiles pull so pulled changes apply
 	// on the next invocation rather than mutating the in-flight run.
-	cfg, cfgErr := config.Load(r.homeDir(), r.xdgConfig())
+	cfg, cfgErr := r.loadConfig()
 	if cfgErr != nil {
 		return r.emitRunError(opts.jsonOut, cfgErr)
 	}
@@ -154,6 +156,10 @@ func (r *runner) runCmd(ctx context.Context, args []string) int {
 		return r.emitRunError(opts.jsonOut, fmt.Errorf("invalid --run-id %q", opts.runID))
 	}
 
+	if err := r.resolveStateHome(); err != nil {
+		return r.emitRunError(opts.jsonOut, err)
+	}
+
 	backend, proxmox := osbackend.Detect()
 	tendBin, _, dualWarn, binErr := r.resolveTendBin()
 
@@ -171,7 +177,7 @@ func (r *runner) runCmd(ctx context.Context, args []string) int {
 
 	// Stage 0: preflight (acquire tend.lock, verify optional dotfiles, probe sudo if needed).
 	preStart := r.env.Now()
-	lk, err := lock.AcquireRetry(r.tendLockPath(), 150*time.Millisecond)
+	lk, err := flock.AcquireRetry(r.tendLockPath(), 150*time.Millisecond)
 	if err != nil {
 		rep.Status = "blocked"
 		now := r.env.Now().UTC()
@@ -198,7 +204,7 @@ func (r *runner) runCmd(ctx context.Context, args []string) int {
 	var repo *dotgit.Repo
 	needDot := cfg.Dotfiles != "" && (opts.stageEnabled("dot-pull") || opts.stageEnabled("dot-push"))
 	if needDot {
-		repo, err = dotgit.Discover(ctx, cfg.Dotfiles, r.homeDir(), r.xdgConfig(), rep.Host, cfg.AUR == "aurlock", opts.nonInteractive)
+		repo, err = dotgit.Discover(ctx, cfg.Dotfiles, r.homeDir(), r.configHome, rep.Host, cfg.AUR == "aurlock", opts.nonInteractive)
 		if err != nil {
 			outcome := report.OutcomeFailed
 			status := "failed"
@@ -621,7 +627,7 @@ func (r *runner) withOptionalArcusLock(arcusEnabled bool, fn func() error) error
 	if !arcusEnabled {
 		return fn()
 	}
-	arcusLk, err := lock.AcquireBlocking(r.arcusLockPath())
+	arcusLk, err := flock.AcquireBlocking(r.arcusLockPath())
 	if err != nil {
 		return fmt.Errorf("acquire arcus lock: %w", err)
 	}
@@ -847,7 +853,7 @@ func (r *runner) runArcusStage(ctx context.Context, opts runOpts, repo *dotgit.R
 		}
 	}
 
-	stdout, stderr, err := r.runCaptured(ctx, nil, "arcus", []string{"apply", "-n", "-json"})
+	stdout, stderr, err := r.runCaptured(ctx, nil, "arcus", []string{"apply", "-n", "--json"})
 	if err != nil {
 		return report.StageResult{
 			Stage:      "arcus",
@@ -904,7 +910,7 @@ func (r *runner) runArcusStage(ctx context.Context, opts runOpts, repo *dotgit.R
 				DurationMS: r.env.Now().Sub(start).Milliseconds(),
 			}
 		}
-		_, applyErrOut, applyErr := r.runCapturedUncancellable(r.stderr, "arcus", []string{"apply", "-non-interactive", "-safe-dot-rev", dotHead})
+		_, applyErrOut, applyErr := r.runCapturedUncancellable(r.stderr, "arcus", []string{"apply", "--non-interactive", "--safe-dot-rev", dotHead})
 		if applyErr != nil {
 			msg := firstErrLine(applyErrOut, applyErr)
 			low := strings.ToLower(applyErrOut + " " + applyErr.Error())
@@ -961,7 +967,7 @@ func (r *runner) runArcusStage(ctx context.Context, opts runOpts, repo *dotgit.R
 		}
 	}
 
-	_, applyErrOut, applyErr := r.runCapturedUncancellable(r.stderr, "arcus", []string{"apply", "-non-interactive", "-plan-hash", opts.planHash})
+	_, applyErrOut, applyErr := r.runCapturedUncancellable(r.stderr, "arcus", []string{"apply", "--non-interactive", "--plan-hash", opts.planHash})
 	if applyErr != nil {
 		low := strings.ToLower(applyErrOut + " " + applyErr.Error())
 		if strings.Contains(low, "plan hash") || strings.Contains(low, "plan changed") || strings.Contains(low, "mismatch") {
@@ -1465,15 +1471,16 @@ type aurlockOutdatedOut struct {
 }
 
 func (r *runner) checkCmd(ctx context.Context, args []string) int {
-	fs := flag.NewFlagSet("check", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newCommandFlags("check")
 	var probeSudo, jsonOut, rescan bool
 	var runID string
-	fs.BoolVar(&probeSudo, "probe-sudo", false, "")
-	fs.StringVar(&runID, "run-id", "", "")
-	fs.BoolVar(&jsonOut, "json", false, "")
-	fs.BoolVar(&rescan, "rescan", false, "")
-	if err := fs.Parse(args); err != nil {
+	fs.BoolVar(&probeSudo, "probe-sudo", false, "Check whether passwordless sudo probes succeed")
+	fs.StringVar(&runID, "run-id", "", "Show the saved run report with this ID")
+	fs.BoolVar(&jsonOut, "json", false, "Write the result as JSON")
+	fs.BoolVar(&rescan, "rescan", false, "Bypass the rebuild check cache")
+	if err := fs.Parse(args); errors.Is(err, flag.ErrHelp) {
+		return r.commandHelp(fs, "")
+	} else if err != nil {
 		return r.emitRunError(jsonOut, fmt.Errorf("check: %w", err))
 	}
 	if fs.NArg() > 0 {
@@ -1483,9 +1490,13 @@ func (r *runner) checkCmd(ctx context.Context, args []string) int {
 		return r.emitRunError(jsonOut, fmt.Errorf("invalid --run-id %q", runID))
 	}
 
-	cfg, cfgErr := config.Load(r.homeDir(), r.xdgConfig())
+	cfg, cfgErr := r.loadConfig()
 	if cfgErr != nil {
 		cfg = config.Default()
+	}
+
+	if err := r.resolveStateHome(); err != nil {
+		return r.emitRunError(jsonOut, err)
 	}
 
 	backend, proxmox := osbackend.Detect()
@@ -1498,7 +1509,7 @@ func (r *runner) checkCmd(ctx context.Context, args []string) int {
 		Features:      cfg.Features(),
 		OSBackend:     backend,
 		Proxmox:       proxmox,
-		LockHeld:      lock.IsHeld(r.tendLockPath()),
+		LockHeld:      flock.IsHeld(r.tendLockPath()),
 	}
 	if cfgErr != nil {
 		rep.ConfigError = cfgErr.Error()
@@ -1598,7 +1609,7 @@ func (r *runner) checkCmd(ctx context.Context, args []string) int {
 				StateDir:        r.tendStateDir(),
 				SkipLiveRebuild: initialLockHeld,
 				SkipLiveRebuildFn: func() bool {
-					return initialLockHeld || lock.IsHeld(tendLockPath)
+					return initialLockHeld || flock.IsHeld(tendLockPath)
 				},
 				ForceRescan: rescan,
 			})
@@ -1610,7 +1621,7 @@ func (r *runner) checkCmd(ctx context.Context, args []string) int {
 				defer wg.Done()
 				dCtx, cancel := context.WithTimeout(checkCtx, 10*time.Second)
 				defer cancel()
-				ins := dotgit.Inspect(dCtx, cfg.Dotfiles, r.homeDir(), r.xdgConfig(), cfg.AUR == "aurlock", true)
+				ins := dotgit.Inspect(dCtx, cfg.Dotfiles, r.homeDir(), r.configHome, cfg.AUR == "aurlock", true)
 				dotStatus = &report.DotStatus{
 					Tracked:    ins.Tracked,
 					Branch:     ins.Branch,
@@ -1714,20 +1725,22 @@ func (r *runner) checkCmd(ctx context.Context, args []string) int {
 }
 
 func (r *runner) diffAURCmd(ctx context.Context, args []string) int {
-	fs := flag.NewFlagSet("diff-aur", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newCommandFlags("diff-aur")
 	var maxBytes int
 	var jsonOut bool
-	fs.IntVar(&maxBytes, "max-bytes", 256<<10, "")
-	fs.BoolVar(&jsonOut, "json", false, "")
-	pos, err := parseFlexible(fs, args)
+	fs.IntVar(&maxBytes, "max-bytes", 256<<10, "Limit diff output to this many bytes (default 262144)")
+	fs.BoolVar(&jsonOut, "json", false, "Write the result as JSON")
+	pos, err := flexflag.Parse(fs, args)
+	if errors.Is(err, flag.ErrHelp) {
+		return r.commandHelp(fs, " [--] <pkgbase> <commit>")
+	}
 	if err != nil {
 		return r.emitRunError(jsonOut, fmt.Errorf("diff-aur: %w", err))
 	}
 	if len(pos) != 2 {
 		return r.emitRunError(jsonOut, errors.New("usage: tend diff-aur [--max-bytes N] [--json] [--] <pkgbase> <commit>"))
 	}
-	cfg, cfgErr := config.Load(r.homeDir(), r.xdgConfig())
+	cfg, cfgErr := r.loadConfig()
 	if cfgErr != nil {
 		return r.emitRunError(jsonOut, cfgErr)
 	}
@@ -1752,18 +1765,20 @@ func (r *runner) diffAURCmd(ctx context.Context, args []string) int {
 }
 
 func (r *runner) adviseAURCmd(ctx context.Context, args []string) int {
-	fs := flag.NewFlagSet("advise-aur", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newCommandFlags("advise-aur")
 	var jsonOut bool
-	fs.BoolVar(&jsonOut, "json", false, "")
-	pos, err := parseFlexible(fs, args)
+	fs.BoolVar(&jsonOut, "json", false, "Write the result as JSON")
+	pos, err := flexflag.Parse(fs, args)
+	if errors.Is(err, flag.ErrHelp) {
+		return r.commandHelp(fs, " [--] <pkgbase> <commit>")
+	}
 	if err != nil {
 		return r.emitRunError(jsonOut, fmt.Errorf("advise-aur: %w", err))
 	}
 	if len(pos) != 2 {
 		return r.emitRunError(jsonOut, errors.New("usage: tend advise-aur [--json] [--] <pkgbase> <commit>"))
 	}
-	cfg, cfgErr := config.Load(r.homeDir(), r.xdgConfig())
+	cfg, cfgErr := r.loadConfig()
 	if cfgErr != nil {
 		return r.emitRunError(jsonOut, cfgErr)
 	}
@@ -1801,20 +1816,22 @@ type approveAURReport struct {
 }
 
 func (r *runner) approveAURCmd(ctx context.Context, args []string) int {
-	fs := flag.NewFlagSet("approve-aur", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newCommandFlags("approve-aur")
 	var network, install, jsonOut bool
-	fs.BoolVar(&network, "network", false, "")
-	fs.BoolVar(&install, "install", false, "")
-	fs.BoolVar(&jsonOut, "json", false, "")
-	pos, err := parseFlexible(fs, args)
+	fs.BoolVar(&network, "network", false, "Allow network access during AUR approval")
+	fs.BoolVar(&install, "install", false, "Install the package after approval")
+	fs.BoolVar(&jsonOut, "json", false, "Write the result as JSON")
+	pos, err := flexflag.Parse(fs, args)
+	if errors.Is(err, flag.ErrHelp) {
+		return r.commandHelp(fs, " [--] <pkgbase> <commit>")
+	}
 	if err != nil {
 		return r.emitRunError(jsonOut, fmt.Errorf("approve-aur: %w", err))
 	}
 	if len(pos) != 2 {
 		return r.emitRunError(jsonOut, errors.New("usage: tend approve-aur [--network] [--install] [--json] [--] <pkgbase> <commit>"))
 	}
-	cfg, cfgErr := config.Load(r.homeDir(), r.xdgConfig())
+	cfg, cfgErr := r.loadConfig()
 	if cfgErr != nil {
 		return r.emitRunError(jsonOut, cfgErr)
 	}
@@ -1824,6 +1841,10 @@ func (r *runner) approveAURCmd(ctx context.Context, args []string) int {
 	pkgbase, commit := pos[0], pos[1]
 	if !validPkgBaseRe.MatchString(pkgbase) || !validCommitRe.MatchString(commit) {
 		return r.emitRunError(jsonOut, fmt.Errorf("invalid pkgbase %q or commit %q", pkgbase, commit))
+	}
+
+	if err := r.resolveStateHome(); err != nil {
+		return r.emitRunError(jsonOut, err)
 	}
 
 	out := approveAURReport{
@@ -1836,7 +1857,7 @@ func (r *runner) approveAURCmd(ctx context.Context, args []string) int {
 		Status:        "completed",
 	}
 
-	lk, err := lock.AcquireRetry(r.tendLockPath(), 150*time.Millisecond)
+	lk, err := flock.AcquireRetry(r.tendLockPath(), 150*time.Millisecond)
 	if err != nil {
 		out.Status = "blocked"
 		out.Error = err.Error()
@@ -1849,7 +1870,7 @@ func (r *runner) approveAURCmd(ctx context.Context, args []string) int {
 
 	var repo *dotgit.Repo
 	if cfg.Dotfiles != "" {
-		repo, err = dotgit.Discover(ctx, cfg.Dotfiles, r.homeDir(), r.xdgConfig(), r.hostname(), true, true)
+		repo, err = dotgit.Discover(ctx, cfg.Dotfiles, r.homeDir(), r.configHome, r.hostname(), true, true)
 		if err != nil {
 			out.Status = "blocked"
 			out.Error = err.Error()
@@ -1961,11 +1982,13 @@ func (r *runner) emitApproveResult(jsonOut bool, out approveAURReport) int {
 }
 
 func (r *runner) restartCmd(ctx context.Context, args []string) int {
-	fs := flag.NewFlagSet("restart", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newCommandFlags("restart")
 	var jsonOut bool
-	fs.BoolVar(&jsonOut, "json", false, "")
-	pos, err := parseFlexible(fs, args)
+	fs.BoolVar(&jsonOut, "json", false, "Write the result as JSON")
+	pos, err := flexflag.Parse(fs, args)
+	if errors.Is(err, flag.ErrHelp) {
+		return r.commandHelp(fs, " [--] <service>")
+	}
 	if err != nil {
 		return r.emitRunError(jsonOut, fmt.Errorf("restart: %w", err))
 	}
@@ -1976,7 +1999,7 @@ func (r *runner) restartCmd(ctx context.Context, args []string) int {
 	if !config.ValidName(name) {
 		return r.emitRunError(jsonOut, fmt.Errorf("invalid service name %q", name))
 	}
-	cfg, cfgErr := config.Load(r.homeDir(), r.xdgConfig())
+	cfg, cfgErr := r.loadConfig()
 	if cfgErr != nil {
 		return r.emitRunError(jsonOut, cfgErr)
 	}

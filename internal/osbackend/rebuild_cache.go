@@ -15,7 +15,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/grunclepug/tend/internal/lock"
+	"github.com/grunclepug/rig/atomicfile"
+	"github.com/grunclepug/rig/flock"
+
 	"github.com/grunclepug/tend/internal/report"
 )
 
@@ -134,7 +136,7 @@ func checkRebuildArchWithEnv(ctx context.Context, opts AdvisoryOpts, env rebuild
 
 	// Single-flight cold scans and rescans across concurrent tend processes.
 	if opts.StateDir != "" {
-		lk, lerr := lock.AcquireContext(ctx, filepath.Join(opts.StateDir, rebuildScanLockFilename))
+		lk, lerr := flock.AcquireContext(ctx, filepath.Join(opts.StateDir, rebuildScanLockFilename))
 		if lerr != nil {
 			if errors.Is(lerr, context.Canceled) || errors.Is(lerr, context.DeadlineExceeded) || ctx.Err() != nil {
 				cached, hasCache = readRebuildCache(cachePath)
@@ -407,26 +409,5 @@ func writeRebuildCache(path string, entry rebuildCacheEntry) error {
 		return err
 	}
 	data = append(data, '\n')
-	tmp, err := os.CreateTemp(dir, ".rebuild-cache-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmpPath, path)
+	return atomicfile.Write(path, data, 0o600)
 }
