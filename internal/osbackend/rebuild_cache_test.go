@@ -10,7 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/grunclepug/tend/internal/lock"
+	"github.com/grunclepug/rig/flock"
+	"github.com/grunclepug/rig/teststub"
 )
 
 func setupFakePacmanEnv(t *testing.T) (rebuildEnv, string, string) {
@@ -51,7 +52,7 @@ func setupFakePacmanEnv(t *testing.T) (rebuildEnv, string, string) {
 
 func TestRebuildCacheHitInvalidationHintsAndSafety(t *testing.T) {
 	env, pkgDesc, stateDir := setupFakePacmanEnv(t)
-	binDir := t.TempDir()
+	stubs := teststub.New(t)
 	countFile := filepath.Join(t.TempDir(), "calls")
 	modeFile := filepath.Join(t.TempDir(), "mode")
 	if err := os.WriteFile(modeFile, []byte("foreign\tfoo-bin\n"), 0o644); err != nil {
@@ -67,11 +68,8 @@ if read -r line; then
 fi
 cat "` + modeFile + `"
 `
-	binPath := filepath.Join(binDir, "checkrebuild")
-	if err := os.WriteFile(binPath, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+	stubs.Write("checkrebuild", script)
+	stubs.PrependPATH()
 	t.Setenv("LD_LIBRARY_PATH", "/tmp/should-be-cleared")
 
 	calls := func() int {
@@ -202,17 +200,14 @@ cat "` + modeFile + `"
 
 func TestRebuildCacheDoesNotPersistMidTransactionDriftOrError(t *testing.T) {
 	env, pkgDesc, stateDir := setupFakePacmanEnv(t)
-	binDir := t.TempDir()
+	stubs := teststub.New(t)
 	// Script mutates desc mid-scan so fpBefore != fpAfter -> must NOT cache!
 	driftScript := `#!/bin/sh
 echo "changed" >> "` + pkgDesc + `"
 echo "foreign	transient-pkg"
 `
-	binPath := filepath.Join(binDir, "checkrebuild")
-	if err := os.WriteFile(binPath, []byte(driftScript), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+	stubs.Write("checkrebuild", driftScript)
+	stubs.PrependPATH()
 
 	opts := AdvisoryOpts{IncludeOSChecks: true, StateDir: stateDir}
 	res := checkRebuildArchWithEnv(context.Background(), opts, env)
@@ -230,9 +225,7 @@ echo "foreign	partial-pkg"
 echo "parallel failed" >&2
 exit 1
 `
-	if err := os.WriteFile(binPath, []byte(failScript), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	stubs.Write("checkrebuild", failScript)
 	failRes := checkRebuildArchWithEnv(context.Background(), opts, env)
 	if len(failRes.Items) != 0 || !strings.Contains(failRes.Error, "parallel failed") {
 		t.Fatalf("expected empty items + error on failed checkrebuild, got %+v", failRes)
@@ -247,7 +240,7 @@ func TestRebuildCacheSingleFlightConcurrentColdScans(t *testing.T) {
 	// Use a live advancing clock so the waiter samples a post-lock timestamp
 	// that is >= the writer's CheckedAt (catching pre-lock `now` bugs).
 	env.Now = time.Now
-	binDir := t.TempDir()
+	stubs := teststub.New(t)
 	countFile := filepath.Join(t.TempDir(), "calls")
 	activeMarker := filepath.Join(t.TempDir(), "active")
 	script := `#!/bin/sh
@@ -261,10 +254,8 @@ sleep 0.2
 rmdir "` + activeMarker + `"
 echo "foreign	singleflight-pkg"
 `
-	if err := os.WriteFile(filepath.Join(binDir, "checkrebuild"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+	stubs.Write("checkrebuild", script)
+	stubs.PrependPATH()
 
 	opts := AdvisoryOpts{IncludeOSChecks: true, StateDir: stateDir}
 	results := make([]rebuildResult, 2)
@@ -295,16 +286,14 @@ echo "foreign	singleflight-pkg"
 
 func TestRebuildCacheCanceledWaiterDoesNotScan(t *testing.T) {
 	env, pkgDesc, stateDir := setupFakePacmanEnv(t)
-	binDir := t.TempDir()
+	stubs := teststub.New(t)
 	countFile := filepath.Join(t.TempDir(), "calls")
 	script := `#!/bin/sh
 echo x >> "` + countFile + `"
 echo "foreign	cached-pkg"
 `
-	if err := os.WriteFile(filepath.Join(binDir, "checkrebuild"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+	stubs.Write("checkrebuild", script)
+	stubs.PrependPATH()
 
 	opts := AdvisoryOpts{IncludeOSChecks: true, StateDir: stateDir}
 	// Populate cache first.
@@ -319,7 +308,7 @@ echo "foreign	cached-pkg"
 
 	// Hold rebuild-scan.lock externally while caller times out.
 	lockPath := filepath.Join(stateDir, rebuildScanLockFilename)
-	lk, err := lock.Acquire(lockPath)
+	lk, err := flock.Acquire(lockPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -339,7 +328,7 @@ echo "foreign	cached-pkg"
 
 func TestRebuildCacheForceRescanAndSafetyPrecedence(t *testing.T) {
 	env, _, stateDir := setupFakePacmanEnv(t)
-	binDir := t.TempDir()
+	stubs := teststub.New(t)
 	countFile := filepath.Join(t.TempDir(), "calls")
 	modeFile := filepath.Join(t.TempDir(), "mode")
 	if err := os.WriteFile(modeFile, []byte("foreign\told-pkg\n"), 0o644); err != nil {
@@ -349,10 +338,8 @@ func TestRebuildCacheForceRescanAndSafetyPrecedence(t *testing.T) {
 echo x >> "` + countFile + `"
 cat "` + modeFile + `"
 `
-	if err := os.WriteFile(filepath.Join(binDir, "checkrebuild"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+	stubs.Write("checkrebuild", script)
+	stubs.PrependPATH()
 
 	calls := func() int {
 		b, err := os.ReadFile(countFile)
@@ -394,7 +381,7 @@ cat "` + modeFile + `"
 }
 
 func TestCheckPackagesClearsStalePrivateDBLock(t *testing.T) {
-	binDir := t.TempDir()
+	stubs := teststub.New(t)
 	stateDir := t.TempDir()
 	dbDir := filepath.Join(stateDir, "checkupdates-db")
 	if err := os.MkdirAll(dbDir, 0o755); err != nil {
@@ -414,10 +401,8 @@ fi
 touch "${CHECKUPDATES_DB}/db.lck"
 echo "linux 6.12.1-1 -> 6.12.2-1"
 `
-	if err := os.WriteFile(filepath.Join(binDir, "checkupdates"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+	stubs.Write("checkupdates", script)
+	stubs.PrependPATH()
 
 	pkgs, err := CheckPackages(context.Background(), BackendPacman, stateDir)
 	if err != nil {
@@ -445,7 +430,7 @@ func TestRebuildCheckDirRootNiceTruncationSkipFnAndDBPath(t *testing.T) {
 
 	// 2. checkrebuild executes with Dir="/" and via `nice -n 10` when nice is on PATH.
 	env, _, stateDir := setupFakePacmanEnv(t)
-	binDir := t.TempDir()
+	stubs := teststub.New(t)
 	niceLog := filepath.Join(t.TempDir(), "nice-args")
 	pwdLog := filepath.Join(t.TempDir(), "pwd-out")
 	niceScript := `#!/bin/sh
@@ -457,13 +442,9 @@ exec "$@"
 pwd > "` + pwdLog + `"
 echo "foreign	dir-checked-pkg"
 `
-	if err := os.WriteFile(filepath.Join(binDir, "nice"), []byte(niceScript), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(binDir, "checkrebuild"), []byte(crScript), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+	stubs.Write("nice", niceScript)
+	stubs.Write("checkrebuild", crScript)
+	stubs.PrependPATH()
 
 	opts := AdvisoryOpts{IncludeOSChecks: true, StateDir: stateDir}
 	res := checkRebuildArchWithEnv(context.Background(), opts, env)
@@ -481,9 +462,7 @@ echo "foreign	dir-checked-pkg"
 	truncScript := `#!/bin/sh
 dd if=/dev/zero bs=65536 count=65 2>/dev/null | tr '\0' 'a'
 `
-	if err := os.WriteFile(filepath.Join(binDir, "checkrebuild"), []byte(truncScript), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	stubs.Write("checkrebuild", truncScript)
 	truncOpts := opts
 	truncOpts.ForceRescan = true
 	truncRes := checkRebuildArchWithEnv(context.Background(), truncOpts, env)
@@ -496,14 +475,12 @@ dd if=/dev/zero bs=65536 count=65 2>/dev/null | tr '\0' 'a'
 	var skipNow atomic.Bool
 	env2, _, stateDir2 := setupFakePacmanEnv(t)
 	lockPath := filepath.Join(stateDir2, rebuildScanLockFilename)
-	lk, err := lock.Acquire(lockPath)
+	lk, err := flock.Acquire(lockPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	crCountFile := filepath.Join(t.TempDir(), "cr-should-not-run")
-	if err := os.WriteFile(filepath.Join(binDir, "checkrebuild"), []byte("#!/bin/sh\necho x >> \""+crCountFile+"\"\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	stubs.Write("checkrebuild", "#!/bin/sh\necho x >> \""+crCountFile+"\"\n")
 	go func() {
 		time.Sleep(80 * time.Millisecond)
 		skipNow.Store(true)
@@ -525,22 +502,18 @@ dd if=/dev/zero bs=65536 count=65 2>/dev/null | tr '\0' 'a'
 	}
 
 	// 5. resolvePacmanDBDir reads `pacman-conf DBPath` and falls back cleanly on error.
-	if err := os.WriteFile(filepath.Join(binDir, "pacman-conf"), []byte("#!/bin/sh\necho /custom/pacman/db/\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	stubs.Write("pacman-conf", "#!/bin/sh\necho /custom/pacman/db/\n")
 	if got := resolvePacmanDBDir(context.Background()); got != "/custom/pacman/db" {
 		t.Fatalf("resolvePacmanDBDir = %q, want /custom/pacman/db", got)
 	}
-	if err := os.WriteFile(filepath.Join(binDir, "pacman-conf"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	stubs.Write("pacman-conf", "#!/bin/sh\nexit 1\n")
 	if got := resolvePacmanDBDir(context.Background()); got != "/var/lib/pacman" {
 		t.Fatalf("resolvePacmanDBDir fallback = %q, want /var/lib/pacman", got)
 	}
 }
 
 func TestCheckPackagesSerializesConcurrentCheckupdates(t *testing.T) {
-	binDir := t.TempDir()
+	stubs := teststub.New(t)
 	stateDir := t.TempDir()
 	marker := filepath.Join(stateDir, "active")
 	// Script fails if two checkupdates instances overlap or CHECKUPDATES_DB is unset.
@@ -555,10 +528,8 @@ sleep 0.15
 rmdir "` + marker + `"
 echo "bash 5.2-1 -> 5.2-2"
 `
-	if err := os.WriteFile(filepath.Join(binDir, "checkupdates"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+	stubs.Write("checkupdates", script)
+	stubs.PrependPATH()
 
 	var wg sync.WaitGroup
 	errs := make([]error, 2)

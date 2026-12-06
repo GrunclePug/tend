@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+
+	rigexecsys "github.com/grunclepug/rig/execsys"
 )
 
 const ProtocolVersion = "1"
@@ -23,24 +25,6 @@ var (
 	depSpecRe    = regexp.MustCompile(`^([a-z0-9@_+][a-z0-9@._+-]*|[A-Za-z0-9_+][A-Za-z0-9._+-]*\.so)((>=|<=|=|>|<)[A-Za-z0-9._:+-]+)?$`)
 	aurRelPathRe = regexp.MustCompile(`^[a-z0-9@_+][a-z0-9@._+-]*/[^/]+\.pkg\.tar\.(zst|xz)$`)
 )
-
-// ScrubEnv clears the process environment to a fixed safe root baseline.
-// Called at startup in main() before anything else when euid == 0 and running exec-system.
-func ScrubEnv() (sudoUser, sudoUID string) {
-	sudoUser = os.Getenv("SUDO_USER")
-	sudoUID = os.Getenv("SUDO_UID")
-	os.Clearenv()
-	_ = os.Setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
-	_ = os.Setenv("HOME", "/root")
-	_ = os.Setenv("LC_ALL", "C.UTF-8")
-	if sudoUser != "" {
-		_ = os.Setenv("SUDO_USER", sudoUser)
-	}
-	if sudoUID != "" {
-		_ = os.Setenv("SUDO_UID", sudoUID)
-	}
-	return sudoUser, sudoUID
-}
 
 // Deps allows injecting OS hooks for unit testing without root.
 type Deps struct {
@@ -81,47 +65,17 @@ func defaultDeps(stdout, stderr io.Writer) Deps {
 	}
 }
 
-// ParsedArgs is the strictly positional parse of `tend exec-system` args.
-type ParsedArgs struct {
-	Proto    string
-	Op       string
-	Operands []string
-}
-
-// ParseArgs strictly parses positional argv without flag.FlagSet so repeated
-// `-op` flags can never override a sudoers-matched first `-op`.
-//
-// Zero-arg ops:  ["-proto", "1", "-op", <op>]
-// Operand ops:   ["-proto", "1", "-op", <op>, "--", <operands...>]
-func ParseArgs(args []string) (ParsedArgs, error) {
-	if len(args) < 4 || args[0] != "-proto" || args[2] != "-op" {
-		return ParsedArgs{}, errors.New("exec-system: expected -proto 1 -op <op> [-- <operands...>]")
-	}
-	proto := args[1]
-	if proto != ProtocolVersion {
-		return ParsedArgs{}, fmt.Errorf("exec-system: unsupported protocol %q (want %s)", proto, ProtocolVersion)
-	}
-	op := args[3]
-	switch op {
-	case "probe", "pacman-upgrade", "apt-upgrade":
-		if len(args) != 4 {
-			return ParsedArgs{}, fmt.Errorf("exec-system: %s takes no extra arguments", op)
-		}
-		return ParsedArgs{Proto: proto, Op: op}, nil
-	case "pacman-deps", "pacman-install-aur", "pacman-remove":
-		if len(args) < 6 || args[4] != "--" {
-			return ParsedArgs{}, fmt.Errorf("exec-system: %s requires '-- <operands...>'", op)
-		}
-		operands := args[5:]
-		for _, a := range operands {
-			if a == "" || strings.HasPrefix(a, "-") {
-				return ParsedArgs{}, fmt.Errorf("exec-system: invalid operand %q", a)
-			}
-		}
-		return ParsedArgs{Proto: proto, Op: op, Operands: operands}, nil
-	default:
-		return ParsedArgs{}, fmt.Errorf("exec-system: unknown op %q", op)
-	}
+// The flags and operand rules must match the per-operation sudoers rules.
+var systemArgs = rigexecsys.Spec{
+	Protocol: ProtocolVersion,
+	Ops: map[string]rigexecsys.OpMode{
+		"probe":              rigexecsys.OpNoOperands,
+		"pacman-upgrade":     rigexecsys.OpNoOperands,
+		"apt-upgrade":        rigexecsys.OpNoOperands,
+		"pacman-deps":        rigexecsys.OpOperands,
+		"pacman-install-aur": rigexecsys.OpOperands,
+		"pacman-remove":      rigexecsys.OpOperands,
+	},
 }
 
 // Run executes `tend exec-system` with real OS dependencies.
@@ -134,7 +88,7 @@ func RunWithDeps(args []string, d Deps) error {
 	if d.GetEUID() != 0 {
 		return errors.New("exec-system must be run as root via sudo")
 	}
-	parsed, err := ParseArgs(args)
+	parsed, err := systemArgs.Parse(args)
 	if err != nil {
 		return err
 	}

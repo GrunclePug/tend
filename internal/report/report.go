@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/grunclepug/rig/atomicfile"
 )
 
 const SchemaVersion = 2
@@ -219,29 +221,8 @@ func WriteRunState(stateDir string, rep RunReport) error {
 		return err
 	}
 	data = append(data, '\n')
-	tmp, err := os.CreateTemp(runsDir, ".run-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(0o600); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
 	dst := filepath.Join(runsDir, rep.RunID+".json")
-	if err := os.Rename(tmpPath, dst); err != nil {
+	if err := atomicfile.Write(dst, data, 0o600); err != nil {
 		return err
 	}
 	pruneRunStates(runsDir, rep.RunID+".json")

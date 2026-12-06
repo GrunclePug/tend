@@ -1,8 +1,11 @@
 module github.com/grunclepug/tend
 
-go 1.27.3
+go 1.27.4
 
-require github.com/BurntSushi/toml v1.6.0
+require (
+	github.com/BurntSushi/toml v1.6.0
+	github.com/grunclepug/rig v0.1.0
+)
 
 require (
 	golang.org/x/exp/typeparams v0.0.0-20231108232855-2478ac86f678 // indirect

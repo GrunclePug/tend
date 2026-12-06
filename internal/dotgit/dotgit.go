@@ -17,6 +17,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/grunclepug/rig/atomicfile"
 )
 
 var (
@@ -516,7 +518,7 @@ func (r *Repo) replayApprovedOnto(ctx context.Context, localHead, targetSHA stri
 		return targetSHA, nil
 	}
 	dst := filepath.Join(r.Root, filepath.FromSlash(r.ApprovedRel))
-	if err := writeFileAtomic(dst, []byte(merged), 0o644); err != nil {
+	if err := atomicfile.Write(dst, []byte(merged), 0o644); err != nil {
 		return "", err
 	}
 	if _, err := r.CommitApprovals(ctx, fmt.Sprintf("aurlock: approvals (%s)", r.Host)); err != nil {
@@ -895,35 +897,6 @@ func (r *Repo) rangeTouchesOnlyApproved(ctx context.Context, revRange string) (b
 		}
 	}
 	return true, nil
-}
-
-func writeFileAtomic(dst string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(dst)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".approved-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(perm); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmpPath, dst)
 }
 
 func (r *Repo) showFileAt(ctx context.Context, rev, rel string) (string, error) {
