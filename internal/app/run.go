@@ -409,8 +409,9 @@ func (r *runner) runCmd(ctx context.Context, args []string) int {
 	r.maybeRunPostChecks(ctx, opts, cfg, backend, dualWarn, &rep)
 
 	// Interactive-only watched-service restart prompts dead last.
+	reader := bufio.NewReader(r.env.Stdin)
 	if !r.stopRequested() && !opts.nonInteractive && opts.stageEnabled("services") && len(rep.Advisories.ServicesPending) > 0 {
-		st := r.runServicesPromptStage(cfg, &rep)
+		st := r.runServicesPromptStage(cfg, &rep, reader)
 		rep.Stages = append(rep.Stages, st)
 	}
 
@@ -418,7 +419,14 @@ func (r *runner) runCmd(ctx context.Context, args []string) int {
 	if (interrupted || r.stopRequested()) && rep.Status == "completed" {
 		rep.Status = "interrupted"
 	}
-	return r.finishRun(opts, rep, true)
+	code := r.finishRun(opts, rep, true)
+	// Viewing a diff must never keep a completed update locked or change its result.
+	_ = lk.Close()
+	if rep.Status == "completed" && !opts.nonInteractive && r.env.StdoutTTY && r.env.Stdin != nil &&
+		len(rep.Advisories.PacnewFiles) > 0 && !r.stopRequested() {
+		r.reviewConfigs(ctx, reader, rep.Advisories.PacnewFiles)
+	}
+	return code
 }
 
 func (r *runner) maybeRunPostChecks(ctx context.Context, opts runOpts, cfg config.Config, backend, dualWarn string, rep *report.RunReport) {
@@ -1279,6 +1287,7 @@ func (r *runner) runPostChecksStage(ctx context.Context, cfg config.Config, back
 	r.logf("==> [post-checks]")
 	adv := osbackend.CheckAdvisories(ctx, backend, osbackend.AdvisoryOpts{
 		IncludeOSChecks: cfg.Checks,
+		ConfigDriftRoot: r.env.ConfigDriftRoot,
 		IncludeArcus:    cfg.Arcus,
 		ArcusEnabled:    cfg.Arcus,
 		AURHelper:       cfg.AUR,
@@ -1299,10 +1308,10 @@ func (r *runner) runPostChecksStage(ctx context.Context, cfg config.Config, back
 		notes = append(notes, adv.ArcusUpdateAvail)
 	}
 	if len(adv.PacnewFiles) > 0 {
-		notes = append(notes, fmt.Sprintf("%d config drift file(s)", len(adv.PacnewFiles)))
+		notes = append(notes, fmt.Sprintf("config files to review: %d", len(adv.PacnewFiles)))
 	}
 	if len(adv.RebuildPackages) > 0 {
-		label := fmt.Sprintf("%d package(s) need rebuild", len(adv.RebuildPackages))
+		label := fmt.Sprintf("checkrebuild findings: %d", len(adv.RebuildPackages))
 		if adv.RebuildStale {
 			label += " (stale)"
 		}
@@ -1351,9 +1360,8 @@ func (r *runner) insideUnit(unit string) bool {
 	return osbackend.InsideUnitCgroup(unit)
 }
 
-func (r *runner) runServicesPromptStage(cfg config.Config, rep *report.RunReport) report.StageResult {
+func (r *runner) runServicesPromptStage(cfg config.Config, rep *report.RunReport, reader *bufio.Reader) report.StageResult {
 	start := r.env.Now()
-	reader := bufio.NewReader(r.env.Stdin)
 	var restarted, deferred, skipped, failed []string
 	var stillPending []report.ServicePending
 
@@ -1440,28 +1448,6 @@ func (r *runner) printHumanSummary(rep report.RunReport) {
 			fmt.Fprintf(r.stdout, "  %s %s -> %s (%s)\n", p.PkgBase, p.InstalledVer, p.AURVer, shortSHA(p.AURCommit))
 		}
 	}
-	if len(rep.Advisories.PacnewFiles) > 0 {
-		fmt.Fprintf(r.stdout, "\nConfig drift files:\n")
-		for _, f := range rep.Advisories.PacnewFiles {
-			fmt.Fprintf(r.stdout, "  %s\n", f)
-		}
-	}
-	if len(rep.Advisories.RebuildPackages) > 0 {
-		staleTag := ""
-		if rep.Advisories.RebuildStale {
-			staleTag = " (stale)"
-		}
-		fmt.Fprintf(r.stdout, "\nPackages needing rebuild%s:\n", staleTag)
-		for _, rb := range rep.Advisories.RebuildPackages {
-			fmt.Fprintf(r.stdout, "  %s -> %s\n", rb.Package, rb.Hint)
-		}
-	}
-	if rep.Advisories.RebuildSkipped != "" {
-		fmt.Fprintf(r.stdout, "\nRebuild check: %s\n", rep.Advisories.RebuildSkipped)
-	}
-	if rep.Advisories.RebuildError != "" {
-		fmt.Fprintf(r.stdout, "\nRebuild check error: %s\n", rep.Advisories.RebuildError)
-	}
 	if rep.Advisories.RebootRequired {
 		fmt.Fprintf(r.stdout, "\nReboot required: %s\n", rep.Advisories.RebootReason)
 	}
@@ -1472,6 +1458,7 @@ func (r *runner) printHumanSummary(rep report.RunReport) {
 			fmt.Fprintf(r.stdout, "\nService restart pending: %s (%s)\n", svc.Name, svc.Reason)
 		}
 	}
+	r.printFileAdvisories(rep.Advisories)
 }
 
 // --- Standalone subcommands ---
@@ -1615,6 +1602,7 @@ func (r *runner) checkCmd(ctx context.Context, args []string) int {
 			defer cancel()
 			advisories = osbackend.CheckAdvisories(advCtx, backend, osbackend.AdvisoryOpts{
 				IncludeOSChecks: cfg.Checks,
+				ConfigDriftRoot: r.env.ConfigDriftRoot,
 				IncludeArcus:    false,
 				ArcusEnabled:    cfg.Arcus,
 				AURHelper:       cfg.AUR,
@@ -1697,29 +1685,11 @@ func (r *runner) checkCmd(ctx context.Context, args []string) int {
 			fmt.Fprintf(r.stdout, "aur error: %s\n", rep.AURError)
 		}
 	}
-	if rep.Advisories.RebuildSkipped != "" {
-		fmt.Fprintf(r.stdout, "rebuild check: %s\n", rep.Advisories.RebuildSkipped)
-	}
-	if rep.Advisories.RebuildError != "" {
-		fmt.Fprintf(r.stdout, "rebuild check error: %s\n", rep.Advisories.RebuildError)
-	}
-	if len(rep.Advisories.RebuildPackages) > 0 {
-		staleTag := ""
-		if rep.Advisories.RebuildStale {
-			staleTag = " (stale)"
-		}
-		fmt.Fprintf(r.stdout, "rebuilds needed: %d%s\n", len(rep.Advisories.RebuildPackages), staleTag)
-		for _, rb := range rep.Advisories.RebuildPackages {
-			if rb.Hint != "" {
-				fmt.Fprintf(r.stdout, "  %s -> %s\n", rb.Package, rb.Hint)
-			} else {
-				fmt.Fprintf(r.stdout, "  %s\n", rb.Package)
-			}
-		}
-	} else if rescan && rep.Advisories.RebuildSkipped == "" && rep.Advisories.RebuildError == "" {
+	r.printFileAdvisories(rep.Advisories)
+	if rescan && len(rep.Advisories.RebuildPackages) == 0 && rep.Advisories.RebuildSkipped == "" && rep.Advisories.RebuildError == "" {
 		if backend == osbackend.BackendPacman && cfg.Checks {
 			if _, err := exec.LookPath("checkrebuild"); err == nil {
-				fmt.Fprintf(r.stdout, "rebuilds needed: 0\n")
+				fmt.Fprintln(r.stdout, "checkrebuild findings: 0")
 			} else {
 				fmt.Fprintf(r.stdout, "rebuild check: checkrebuild not installed\n")
 			}

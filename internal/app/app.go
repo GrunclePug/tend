@@ -39,6 +39,8 @@ type Env struct {
 	Stdout            io.Writer
 	Stderr            io.Writer
 	TTY               bool
+	StdoutTTY         bool
+	ConfigDriftRoot   string // tests use a temporary directory instead of /etc
 	Getenv            func(string) string
 	Version           string
 	TendBin           string // test override; production resolves os.Executable against /usr/bin/tend and /usr/local/bin/tend
