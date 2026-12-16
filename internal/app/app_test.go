@@ -133,6 +133,8 @@ fi
 exit 0`)
 
 	if backend == "pacman" {
+		f.stubs.WriteFile("pacman/local/example/desc", "%NAME%\nexample\n")
+		f.stubs.WriteExit("pacman-conf", 0, filepath.Join(f.stubs.StateDir, "pacman")+"\n", "")
 		f.stubs.WriteLogged("pacman", `if [ "$1" = "-Qu" ]; then exit 1; fi; exit 0`)
 		f.stubs.Write("checkupdates", `printf 'ripgrep 14.1.0-1 -> 14.1.1-1\n'`)
 		f.stubs.WriteLogged("aurlock", `if [ "$1" = "outdated" ]; then
@@ -634,6 +636,7 @@ func TestInterruptedRunReportsInterruptedAndExitsNonZero(t *testing.T) {
 	code := Run(context.Background(), Env{
 		Args:             []string{"run", "--non-interactive", "--json", "--dot-rev", f.headSHA},
 		Stdin:            strings.NewReader(""),
+		ConfigDriftRoot:  f.stubs.StateDir,
 		Stdout:           &out,
 		Stderr:           &errBuf,
 		TTY:              false,
@@ -700,12 +703,13 @@ func TestCheckRescanFlagAndHumanOutput(t *testing.T) {
 	if err := os.WriteFile(modeFile, []byte(""), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	f.stubs.WriteFile("sample.pacnew", "pending")
 	code, stdout, stderr = runCheck("--rescan")
 	if code != 0 {
 		t.Fatalf("tend check --rescan: code=%d stderr=%s", code, stderr)
 	}
-	if !strings.Contains(stdout, "checkrebuild findings: 0") {
-		t.Fatalf("expected explicit zero on human --rescan, got:\n%s", stdout)
+	if idx := strings.Index(stdout, "checkrebuild findings: 0"); idx < 0 || idx > strings.Index(stdout, "sample.pacnew") {
+		t.Fatalf("expected explicit zero before config files on human --rescan, got:\n%s", stdout)
 	}
 	rawCalls, _ := os.ReadFile(countFile)
 	if calls := len(strings.Split(strings.TrimSpace(string(rawCalls)), "\n")); calls != 2 {

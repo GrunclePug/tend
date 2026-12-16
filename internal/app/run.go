@@ -1685,7 +1685,6 @@ func (r *runner) checkCmd(ctx context.Context, args []string) int {
 			fmt.Fprintf(r.stdout, "aur error: %s\n", rep.AURError)
 		}
 	}
-	r.printFileAdvisories(rep.Advisories)
 	if rescan && len(rep.Advisories.RebuildPackages) == 0 && rep.Advisories.RebuildSkipped == "" && rep.Advisories.RebuildError == "" {
 		if backend == osbackend.BackendPacman && cfg.Checks {
 			if _, err := exec.LookPath("checkrebuild"); err == nil {
@@ -1707,6 +1706,7 @@ func (r *runner) checkCmd(ctx context.Context, args []string) int {
 			fmt.Fprintf(r.stdout, "service restart pending: %s (%s)\n", svc.Name, svc.Reason)
 		}
 	}
+	r.printFileAdvisories(rep.Advisories)
 	return exitOK
 }
 

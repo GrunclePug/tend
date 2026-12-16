@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/grunclepug/tend/internal/report"
 )
@@ -39,7 +40,7 @@ func (r *runner) printFileAdvisories(adv report.Advisories) {
 		}
 	}
 	if len(adv.PacnewFiles) > 0 {
-		fmt.Fprintln(r.stdout, "\nConfiguration files to review (may predate this run)")
+		fmt.Fprintln(r.stdout, "\nConfiguration files to review (may include earlier updates)")
 		for i, path := range adv.PacnewFiles {
 			fmt.Fprintf(r.stdout, "  %d. %q\n", i+1, path)
 		}
@@ -97,6 +98,7 @@ func (r *runner) reviewConfigs(ctx context.Context, reader *bufio.Reader, paths 
 		}
 		line, err := reader.ReadString('\n')
 		if err != nil || r.stopRequested() || ctx.Err() != nil {
+			fmt.Fprintln(r.stdout)
 			return
 		}
 		line = strings.TrimSpace(line)
@@ -160,12 +162,17 @@ func (r *runner) showConfigDiff(ctx context.Context, installed, path string) {
 		lines--
 		remaining -= len(line)
 		var safe strings.Builder
-		for _, ch := range line {
-			if ch == '\n' || ch == '\t' || strconv.IsPrint(ch) {
+		for len(line) > 0 {
+			ch, size := utf8.DecodeRuneInString(line)
+			switch {
+			case ch == utf8.RuneError && size == 1:
+				fmt.Fprintf(&safe, "\\x%02x", line[0])
+			case ch == '\n' || ch == '\t' || strconv.IsPrint(ch):
 				safe.WriteRune(ch)
-			} else {
+			default:
 				safe.WriteString(strings.Trim(strconv.QuoteRune(ch), "'"))
 			}
+			line = line[size:]
 		}
 		fmt.Fprint(r.stdout, safe.String())
 	}

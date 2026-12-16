@@ -139,6 +139,9 @@ func TestReviewGates(t *testing.T) {
 			if tc.name == "missing diff" && !strings.Contains(got, "diff not installed") {
 				t.Fatalf("missing diagnostic: %s", got)
 			}
+			if tc.name == "eof" && !strings.HasSuffix(got, "\n") {
+				t.Fatalf("unfinished prompt: %q", got)
+			}
 		})
 	}
 }
@@ -195,6 +198,21 @@ func TestReviewSkipsUnusableFiles(t *testing.T) {
 	}
 }
 
+func TestConfigPairUnreadable(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read mode 000 files")
+	}
+	stubs := teststub.New(t)
+	stubs.WriteFile("private", "live")
+	path := stubs.WriteFile("private.pacnew", "pending")
+	if err := os.Chmod(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := configPair(path); err == nil || !strings.Contains(err.Error(), "cannot read") {
+		t.Fatalf("unreadable file: %v", err)
+	}
+}
+
 func TestConfigDiffResults(t *testing.T) {
 	stubs := teststub.New(t)
 	stubs.IsolatePATH()
@@ -203,6 +221,7 @@ func TestConfigDiffResults(t *testing.T) {
 		out, stderr, want string
 	}{
 		{0, "", "", "No differences"},
+		{1, "-\xe9\n+\xe8\n", "", "-\\xe9\n+\\xe8\n"},
 		{1, strings.Repeat("+line\n", 201), "", "[diff truncated]"},
 		{1, strings.Repeat("x", 65537), "", "[diff truncated]"},
 		{2, "discard", "bad\x1b[2J\u009b", "bad\\x1b[2J\\u009b"},
