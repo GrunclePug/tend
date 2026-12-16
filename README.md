@@ -22,6 +22,7 @@ A configurable multi-distro system update workflow manager for Arch Linux, Debia
 ### Requirements
 
 * Arch Linux, Debian 13, Ubuntu 24.04, or Ubuntu 26.04 with `sudo`
+* Optional GNU `diff` (diffutils) for interactive configuration comparisons
 * To build from source: Go 1.27.4 or newer and Make
 
 ### Download
@@ -59,6 +60,7 @@ tend --skip packages                        # skip OS package upgrades
 tend --only rustup,flatpak                  # run specific stages or configured steps
 tend check --json                           # read-only pending updates, advisories, and last run
 tend check --rescan                         # bypass rebuild cache and force a fresh checkrebuild scan
+tend --only post-checks                     # check advisories and offer configuration diffs without upgrading
 tend restart <service>                      # restart a configured [[service]] outside its cgroup
 tend diff-aur <pkgbase> <commit> --json     # inspect AUR diff (requires aur = "aurlock")
 tend advise-aur <pkgbase> <commit> --json   # AI second opinion via aurlock
@@ -99,6 +101,16 @@ restart = ["systemctl", "--user", "restart", "myapp.service"]
 ```
 
 Steps and service commands run as the invoking user — `tend` refuses to execute config-driven subcommands as root (`EUID 0`), and `config.toml` rejects direct privilege escalators (`sudo`, `doas`, `pkexec`, `su`, `run0`) in `argv[0]` as a sanity lint. Missing executables in optional `[[step]]` entries skip cleanly so one `config.toml` can be shared across machines (a missing executable in a `required = true` step fails the run). Leading `~/` is expanded in `dotfiles` and command executable paths (`argv[0]`).
+
+## Post-update review
+
+A run can finish with `completed` and still show `needs_review` under `post-checks`. These checks report what they found on disk, including files left by earlier updates.
+
+On Arch, run `checkrebuild -v` to investigate flagged packages. The scanner can miss libraries supplied by an application's launcher or flag an optional component. Confirm a library is required and missing before using a rebuild hint. Tend never rebuilds a package based on this check.
+
+Both `tend` and `tend check` list pending or saved configuration files (`.pacnew`, `.pacsave`, `.dpkg-dist`, `.dpkg-new` and `.ucf-dist`). After a completed interactive run, enter a file number to compare the installed file with the listed copy. The `-` lines come from the installed file and the `+` lines from the copy. Choose another number to keep reviewing or press Enter to finish. Use `tend --only post-checks` to return later.
+
+Comparisons are read-only and may show sensitive values. Tend only offers them when both input and output are terminals, after saving the report and releasing the update lock. It skips inaccessible files, symlinks and missing counterparts. It never saves diff contents. `tend check`, `--json` and `--non-interactive` never prompt for comparisons.
 
 ## Opt-in `sudoers` Rules
 

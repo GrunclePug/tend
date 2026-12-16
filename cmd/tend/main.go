@@ -96,6 +96,7 @@ func run() int {
 		Stdout:         os.Stdout,
 		Stderr:         os.Stderr,
 		TTY:            isTTY,
+		StdoutTTY:      tty.IsTerminal(os.Stdout),
 		Getenv:         os.Getenv,
 		Version:        Version,
 		StopAfterStage: stopAfterStage,

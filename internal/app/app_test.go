@@ -133,6 +133,8 @@ fi
 exit 0`)
 
 	if backend == "pacman" {
+		f.stubs.WriteFile("pacman/local/example/desc", "%NAME%\nexample\n")
+		f.stubs.WriteExit("pacman-conf", 0, filepath.Join(f.stubs.StateDir, "pacman")+"\n", "")
 		f.stubs.WriteLogged("pacman", `if [ "$1" = "-Qu" ]; then exit 1; fi; exit 0`)
 		f.stubs.Write("checkupdates", `printf 'ripgrep 14.1.0-1 -> 14.1.1-1\n'`)
 		f.stubs.WriteLogged("aurlock", `if [ "$1" = "outdated" ]; then
@@ -171,6 +173,7 @@ func (f *fakeFixture) run(args ...string) (int, string, string) {
 	code := Run(context.Background(), Env{
 		Args:             args,
 		Stdin:            strings.NewReader(""),
+		ConfigDriftRoot:  f.stubs.StateDir,
 		Stdout:           &out,
 		Stderr:           &errBuf,
 		TTY:              false,
@@ -633,6 +636,7 @@ func TestInterruptedRunReportsInterruptedAndExitsNonZero(t *testing.T) {
 	code := Run(context.Background(), Env{
 		Args:             []string{"run", "--non-interactive", "--json", "--dot-rev", f.headSHA},
 		Stdin:            strings.NewReader(""),
+		ConfigDriftRoot:  f.stubs.StateDir,
 		Stdout:           &out,
 		Stderr:           &errBuf,
 		TTY:              false,
@@ -672,6 +676,7 @@ func TestCheckRescanFlagAndHumanOutput(t *testing.T) {
 		var out, errBuf bytes.Buffer
 		code := Run(context.Background(), Env{
 			Args:             append([]string{"check"}, args...),
+			ConfigDriftRoot:  f.stubs.StateDir,
 			Stdin:            strings.NewReader(""),
 			Stdout:           &out,
 			Stderr:           &errBuf,
@@ -689,7 +694,8 @@ func TestCheckRescanFlagAndHumanOutput(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("tend check: code=%d stderr=%s", code, stderr)
 	}
-	if !strings.Contains(stdout, "rebuilds needed: 1") || !strings.Contains(stdout, "pkg-a ->") {
+	if !strings.Contains(stdout, "checkrebuild findings: 1") || !strings.Contains(stdout, "checkrebuild -v") ||
+		!strings.Contains(stdout, "pkg-a  (if confirmed, aurlock install pkg-a") {
 		t.Fatalf("expected rebuild output in human tend check, got:\n%s", stdout)
 	}
 
@@ -697,12 +703,13 @@ func TestCheckRescanFlagAndHumanOutput(t *testing.T) {
 	if err := os.WriteFile(modeFile, []byte(""), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	f.stubs.WriteFile("sample.pacnew", "pending")
 	code, stdout, stderr = runCheck("--rescan")
 	if code != 0 {
 		t.Fatalf("tend check --rescan: code=%d stderr=%s", code, stderr)
 	}
-	if !strings.Contains(stdout, "rebuilds needed: 0") {
-		t.Fatalf("expected explicit 'rebuilds needed: 0' on human --rescan, got:\n%s", stdout)
+	if idx := strings.Index(stdout, "checkrebuild findings: 0"); idx < 0 || idx > strings.Index(stdout, "sample.pacnew") {
+		t.Fatalf("expected explicit zero before config files on human --rescan, got:\n%s", stdout)
 	}
 	rawCalls, _ := os.ReadFile(countFile)
 	if calls := len(strings.Split(strings.TrimSpace(string(rawCalls)), "\n")); calls != 2 {
@@ -728,19 +735,30 @@ func TestCheckRescanFlagAndHumanOutput(t *testing.T) {
 	if !rep.LockHeld || rep.Advisories.RebuildSkipped == "" {
 		t.Fatalf("expected lock_held=true and rebuild_skipped set, got lock_held=%v adv=%+v", rep.LockHeld, rep.Advisories)
 	}
+	code, stdout, stderr = runCheck("--rescan")
+	if code != 0 || !strings.Contains(stdout, "skipped while tend.lock is held") || strings.Contains(stdout, "findings: 0") {
+		t.Fatalf("locked rescan: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+	}
 	rawCalls, _ = os.ReadFile(countFile)
 	if calls := len(strings.Split(strings.TrimSpace(string(rawCalls)), "\n")); calls != 2 {
 		t.Fatalf("expected locked --rescan not to invoke checkrebuild (want 2, got %d)", calls)
 	}
 	_ = lk.Close()
 
-	// 4. With checks = false, --rescan must NOT print a false "rebuilds needed: 0".
+	// 4. A skipped scan must never be reported as clean.
+	if err := os.Remove(filepath.Join(f.stubs.BinDir, "checkrebuild")); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr = runCheck("--rescan")
+	if code != 0 || !strings.Contains(stdout, "checkrebuild not installed") || strings.Contains(stdout, "findings: 0") {
+		t.Fatalf("missing scanner: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+	}
 	f.writeConfig("checks = false\n")
 	code, stdout, stderr = runCheck("--rescan")
 	if code != 0 {
 		t.Fatalf("tend check --rescan (checks=false): code=%d stderr=%s", code, stderr)
 	}
-	if strings.Contains(stdout, "rebuilds needed: 0") || !strings.Contains(stdout, "rebuild check: not applicable") {
+	if strings.Contains(stdout, "checkrebuild findings: 0") || !strings.Contains(stdout, "rebuild check: not applicable") {
 		t.Fatalf("expected 'rebuild check: not applicable' when checks=false, got:\n%s", stdout)
 	}
 }

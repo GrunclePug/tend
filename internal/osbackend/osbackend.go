@@ -5,6 +5,7 @@ package osbackend
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -34,8 +35,9 @@ const (
 // AdvisoryOpts configures which read-only advisories CheckAdvisories runs.
 type AdvisoryOpts struct {
 	IncludeOSChecks   bool
-	IncludeArcus      bool // run `arcus doctor` + `arcus update -n` (post-checks during run; omitted in `tend check`)
-	ArcusEnabled      bool // whether arcus is enabled in config (for rebuild hints)
+	ConfigDriftRoot   string // defaults to /etc
+	IncludeArcus      bool   // run `arcus doctor` + `arcus update -n` (post-checks during run; omitted in `tend check`)
+	ArcusEnabled      bool   // whether arcus is enabled in config (for rebuild hints)
 	AURHelper         string
 	Services          []config.Service
 	DualBinaryWarn    string
@@ -249,12 +251,13 @@ func CheckAdvisories(ctx context.Context, backend string, opts AdvisoryOpts) rep
 
 	// 2. OS-specific config drift, rebuild, and reboot checks.
 	if opts.IncludeOSChecks {
+		root := cmp.Or(opts.ConfigDriftRoot, "/etc")
 		switch backend {
 		case BackendPacman:
 			wg.Add(2)
 			go func() {
 				defer wg.Done()
-				pacnewFiles = scanConfigDriftFiles(ctx, "/etc", []string{".pacnew", ".pacsave"})
+				pacnewFiles = scanConfigDriftFiles(ctx, root, []string{".pacnew", ".pacsave"})
 				rebootRequired, rebootReason = checkArchKernelReboot(ctx)
 			}()
 			go func() {
@@ -265,7 +268,7 @@ func CheckAdvisories(ctx context.Context, backend string, opts AdvisoryOpts) rep
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				pacnewFiles = scanConfigDriftFiles(ctx, "/etc", []string{".dpkg-dist", ".dpkg-new", ".ucf-dist"})
+				pacnewFiles = scanConfigDriftFiles(ctx, root, []string{".dpkg-dist", ".dpkg-new", ".ucf-dist"})
 				if _, err := os.Stat("/var/run/reboot-required"); err == nil {
 					rebootRequired = true
 					rebootReason = "/var/run/reboot-required present"
