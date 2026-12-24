@@ -275,6 +275,7 @@ func (c Config) Features() report.Features {
 		Dotfiles: c.Dotfiles != "",
 		Arcus:    c.Arcus,
 		AUR:      c.AUR,
+		DotFetch: c.Dotfiles != "",
 	}
 }
 

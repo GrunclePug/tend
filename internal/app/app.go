@@ -97,6 +97,8 @@ func Run(ctx context.Context, env Env) int {
 		return r.adviseAURCmd(ctx, args[1:])
 	case "approve-aur":
 		return r.approveAURCmd(ctx, args[1:])
+	case "dot-fetch":
+		return r.dotFetchCmd(ctx, args[1:])
 	case "restart":
 		return r.restartCmd(ctx, args[1:])
 	case "update":
@@ -126,6 +128,7 @@ commands:
   diff-aur     show AUR package diff for <pkgbase> <commit> (requires aur = "aurlock")
   advise-aur   request AI second opinion for <pkgbase> <commit> (requires aur = "aurlock")
   approve-aur  approve (and optionally install + push) <pkgbase> <commit>
+  dot-fetch    compare the dotfiles checkout with its upstream (--json)
   restart      restart a configured [[service]] by name (refused inside its cgroup)
   update       checksum-verified self-update of standalone /usr/local/bin/tend
   version      print tend version

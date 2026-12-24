@@ -66,6 +66,7 @@ tend restart <service>                      # restart a configured [[service]] o
 tend diff-aur <pkgbase> <commit> --json     # inspect AUR diff (requires aur = "aurlock")
 tend advise-aur <pkgbase> <commit> --json   # AI second opinion via aurlock
 tend approve-aur <pkgbase> <commit> --install --json
+tend dot-fetch --json                       # fetch the dotfiles upstream and compare it with the checkout
 tend update                                 # checksum-verified self-update (/usr/local/bin/tend only)
 tend version                                # print version and exit
 ```

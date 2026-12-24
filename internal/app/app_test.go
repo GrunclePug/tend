@@ -342,7 +342,7 @@ func TestArchFullNonInteractivePipelineOrderAndOutputs(t *testing.T) {
 	if err := json.Unmarshal([]byte(cOut), &chk); err != nil {
 		t.Fatalf("unmarshal check: %v", err)
 	}
-	if chk.SchemaVersion != 2 || chk.TendBin != BinPathUsr || !chk.Features.Dotfiles || !chk.Features.Arcus || chk.Features.AUR != "aurlock" {
+	if chk.SchemaVersion != 2 || chk.TendBin != BinPathUsr || !chk.Features.Dotfiles || !chk.Features.DotFetch || !chk.Features.Arcus || chk.Features.AUR != "aurlock" {
 		t.Fatalf("unexpected check metadata: %+v", chk)
 	}
 	if chk.PackagesCount != 1 || len(chk.AUROutdated) != 1 || chk.RunState == nil || chk.RunState.RunID != "job-42" || chk.SudoReady == nil || !*chk.SudoReady {

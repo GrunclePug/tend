@@ -38,6 +38,7 @@ type Features struct {
 	Dotfiles bool   `json:"dotfiles"`
 	Arcus    bool   `json:"arcus"`
 	AUR      string `json:"aur,omitempty"`
+	DotFetch bool   `json:"dot_fetch"` // `tend dot-fetch` works here
 }
 
 type StageResult struct {
