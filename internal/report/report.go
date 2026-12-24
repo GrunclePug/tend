@@ -306,10 +306,7 @@ func pruneRunStates(runsDir, keepName string) {
 		}
 		items = append(items, item{name: e.Name(), mod: fi.ModTime()})
 	}
-	limit := maxRetainedRuns - 1
-	if keepName == "" {
-		limit = maxRetainedRuns
-	}
+	limit := maxRetainedRuns - 1 // keepName is the remaining one
 	if len(items) <= limit {
 		return
 	}
