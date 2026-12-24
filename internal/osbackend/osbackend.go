@@ -32,6 +32,16 @@ const (
 	BackendUnknown = "unknown"
 )
 
+// maxDriftFiles caps how many configuration files one drift scan lists.
+const maxDriftFiles = 64
+
+// Suffixes of the pending or saved configuration files each package manager
+// leaves behind. pacman numbers older .pacsave backups (.pacsave.1).
+var (
+	pacmanDriftRe = regexp.MustCompile(`\.(pacnew|pacsave(\.[0-9]+)?)$`)
+	aptDriftRe    = regexp.MustCompile(`\.(dpkg-dist|dpkg-new|ucf-dist)$`)
+)
+
 // AdvisoryOpts configures which read-only advisories CheckAdvisories runs.
 type AdvisoryOpts struct {
 	IncludeOSChecks   bool
@@ -210,6 +220,7 @@ func CheckAdvisories(ctx context.Context, backend string, opts AdvisoryOpts) rep
 		doctorOutput     string
 		arcusUpdateAvail string
 		pacnewFiles      []string
+		pacnewPartial    bool
 		rebuildRes       rebuildResult
 		rebootRequired   bool
 		rebootReason     string
@@ -257,7 +268,7 @@ func CheckAdvisories(ctx context.Context, backend string, opts AdvisoryOpts) rep
 			wg.Add(2)
 			go func() {
 				defer wg.Done()
-				pacnewFiles = scanConfigDriftFiles(ctx, root, []string{".pacnew", ".pacsave"})
+				pacnewFiles, pacnewPartial = scanConfigDrift(ctx, root, pacmanDriftRe)
 				rebootRequired, rebootReason = checkArchKernelReboot(ctx)
 			}()
 			go func() {
@@ -268,7 +279,7 @@ func CheckAdvisories(ctx context.Context, backend string, opts AdvisoryOpts) rep
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				pacnewFiles = scanConfigDriftFiles(ctx, root, []string{".dpkg-dist", ".dpkg-new", ".ucf-dist"})
+				pacnewFiles, pacnewPartial = scanConfigDrift(ctx, root, aptDriftRe)
 				if _, err := os.Stat("/var/run/reboot-required"); err == nil {
 					rebootRequired = true
 					rebootReason = "/var/run/reboot-required present"
@@ -293,6 +304,7 @@ func CheckAdvisories(ctx context.Context, backend string, opts AdvisoryOpts) rep
 		DoctorOutput:      doctorOutput,
 		ArcusUpdateAvail:  arcusUpdateAvail,
 		PacnewFiles:       pacnewFiles,
+		PacnewPartial:     pacnewPartial,
 		RebuildPackages:   rebuildRes.Items,
 		RebuildStale:      rebuildRes.Stale,
 		RebuildSkipped:    rebuildRes.Skipped,
@@ -408,32 +420,34 @@ func countDoctorIssues(out string) int {
 	return n
 }
 
-func scanConfigDriftFiles(ctx context.Context, root string, suffixes []string) []string {
-	var found []string
+// scanConfigDrift lists up to maxDriftFiles files under root with a drift
+// suffix. partial means it stopped early, at one match past the limit or on a
+// canceled ctx. Directories the user cannot read are skipped without setting
+// partial: every /etc has some, so the flag would always be on.
+func scanConfigDrift(ctx context.Context, root string, suffix *regexp.Regexp) (found []string, partial bool) {
 	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if ctx.Err() != nil {
+			partial = true
 			return fs.SkipAll
 		}
-		if err != nil {
+		if err != nil || d.IsDir() || !suffix.MatchString(d.Name()) {
 			return nil
 		}
-		if d.IsDir() {
-			return nil
-		}
-		name := d.Name()
-		for _, sfx := range suffixes {
-			if strings.HasSuffix(name, sfx) {
-				found = append(found, p)
-				break
-			}
-		}
-		if len(found) >= 64 {
+		if len(found) == maxDriftFiles {
+			partial = true
 			return fs.SkipAll
 		}
+		found = append(found, p)
 		return nil
 	})
 	slices.Sort(found)
-	return found
+	return found, partial
+}
+
+// DriftSuffix returns the whole suffix of a path listed by the drift scan, such
+// as .pacnew or .pacsave.1, or "" for any other path.
+func DriftSuffix(path string) string {
+	return cmp.Or(pacmanDriftRe.FindString(path), aptDriftRe.FindString(path))
 }
 
 func checkArchKernelReboot(ctx context.Context) (bool, string) {

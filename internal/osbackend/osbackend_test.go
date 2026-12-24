@@ -2,6 +2,11 @@ package osbackend
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
 	"testing"
 
 	"github.com/grunclepug/rig/teststub"
@@ -72,5 +77,78 @@ func TestCgroupMatchesUnitExactSegment(t *testing.T) {
 	}
 	if CgroupMatchesUnit(cg, "my") {
 		t.Fatal("prefix substring should not match")
+	}
+}
+
+func TestScanConfigDriftSuffixes(t *testing.T) {
+	names := []string{
+		"a.pacnew", "b.pacsave", "c.pacsave.1", "d.pacsave.12", "e.pacsave.1.pacnew",
+		"f.dpkg-dist", "g.dpkg-new", "h.ucf-dist",
+		"i.pacsave.", "j.pacsave.old", "k.pacsave.1a", "l.pacnew.1", "m.dpkg-dist.1", "n.1", "opacsave.1",
+	}
+	root := t.TempDir()
+	for _, name := range names {
+		writeEmpty(t, filepath.Join(root, name))
+	}
+	for _, tc := range []struct {
+		name   string
+		suffix *regexp.Regexp
+		want   map[string]string // file name to suffix
+	}{
+		{BackendPacman, pacmanDriftRe, map[string]string{
+			"a.pacnew": ".pacnew", "b.pacsave": ".pacsave", "c.pacsave.1": ".pacsave.1",
+			"d.pacsave.12": ".pacsave.12", "e.pacsave.1.pacnew": ".pacnew",
+		}},
+		{BackendApt, aptDriftRe, map[string]string{
+			"f.dpkg-dist": ".dpkg-dist", "g.dpkg-new": ".dpkg-new", "h.ucf-dist": ".ucf-dist",
+		}},
+	} {
+		found, partial := scanConfigDrift(t.Context(), root, tc.suffix)
+		if partial || len(found) != len(tc.want) {
+			t.Errorf("%s: found %v, partial %v", tc.name, found, partial)
+		}
+		for _, path := range found {
+			if want, ok := tc.want[filepath.Base(path)]; !ok || DriftSuffix(path) != want {
+				t.Errorf("%s: %s has suffix %q, want %q", tc.name, path, DriftSuffix(path), want)
+			}
+		}
+	}
+	if got := DriftSuffix(filepath.Join(root, "l.pacnew.1")); got != "" {
+		t.Errorf("suffix %q for an unrelated file", got)
+	}
+}
+
+func TestScanConfigDriftPartial(t *testing.T) {
+	root := t.TempDir()
+	unreadable := filepath.Join(root, "private")
+	if err := os.Mkdir(unreadable, 0); err != nil {
+		t.Fatal(err)
+	}
+	for i := range maxDriftFiles {
+		writeEmpty(t, filepath.Join(root, fmt.Sprintf("%02d.pacnew", i)))
+	}
+	writeEmpty(t, filepath.Join(root, "zz"))
+	full, partial := scanConfigDrift(t.Context(), root, pacmanDriftRe)
+	if len(full) != maxDriftFiles || partial {
+		t.Fatalf("at the limit: %d files, partial %v", len(full), partial)
+	}
+
+	writeEmpty(t, filepath.Join(root, "zz.pacsave.1"))
+	capped, partial := scanConfigDrift(t.Context(), root, pacmanDriftRe)
+	if !slices.Equal(capped, full) || !partial {
+		t.Fatalf("past the limit: %d files, partial %v", len(capped), partial)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if found, partial := scanConfigDrift(ctx, root, pacmanDriftRe); len(found) != 0 || !partial {
+		t.Fatalf("canceled: %d files, partial %v", len(found), partial)
+	}
+}
+
+func writeEmpty(t *testing.T, path string) {
+	t.Helper()
+	if err := os.WriteFile(path, nil, 0o644); err != nil {
+		t.Fatal(err)
 	}
 }

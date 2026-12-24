@@ -95,6 +95,7 @@ type Advisories struct {
 	DoctorOutput      string           `json:"doctor_output,omitempty"`
 	ArcusUpdateAvail  string           `json:"arcus_update_available,omitempty"`
 	PacnewFiles       []string         `json:"pacnew_files,omitempty"`
+	PacnewPartial     bool             `json:"pacnew_partial,omitempty"` // the scan stopped early; more files may exist
 	RebuildPackages   []RebuildItem    `json:"rebuild_packages,omitempty"`
 	RebuildStale      bool             `json:"rebuild_stale,omitempty"`
 	RebuildSkipped    string           `json:"rebuild_skipped,omitempty"`

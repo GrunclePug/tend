@@ -1322,8 +1322,12 @@ func (r *runner) runPostChecksStage(ctx context.Context, cfg config.Config, back
 	if adv.ArcusUpdateAvail != "" {
 		notes = append(notes, adv.ArcusUpdateAvail)
 	}
-	if len(adv.PacnewFiles) > 0 {
-		notes = append(notes, fmt.Sprintf("config files to review: %d", len(adv.PacnewFiles)))
+	if len(adv.PacnewFiles) > 0 || adv.PacnewPartial {
+		label := fmt.Sprintf("config files to review: %d", len(adv.PacnewFiles))
+		if adv.PacnewPartial {
+			label += " (incomplete list)"
+		}
+		notes = append(notes, label)
 	}
 	if len(adv.RebuildPackages) > 0 {
 		label := fmt.Sprintf("checkrebuild findings: %d", len(adv.RebuildPackages))

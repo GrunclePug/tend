@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/grunclepug/tend/internal/osbackend"
 	"github.com/grunclepug/tend/internal/report"
 )
 
@@ -39,18 +40,21 @@ func (r *runner) printFileAdvisories(adv report.Advisories) {
 			fmt.Fprintln(r.stdout)
 		}
 	}
-	if len(adv.PacnewFiles) > 0 {
+	if len(adv.PacnewFiles) > 0 || adv.PacnewPartial {
 		fmt.Fprintln(r.stdout, "\nConfiguration files to review (may include earlier updates)")
 		for i, path := range adv.PacnewFiles {
 			fmt.Fprintf(r.stdout, "  %d. %q\n", i+1, path)
 		}
+		if adv.PacnewPartial {
+			fmt.Fprintln(r.stdout, "  The scan stopped early, so more files may need review.")
+		}
 	}
 }
 
-// Only the current OS scan supplies paths. Each recognized suffix is one
-// extension, including .pacsave, where the installed file may no longer exist.
+// Only the current OS scan supplies paths. The installed file may no longer
+// exist, as is usual for .pacsave.
 func configPair(path string) (string, error) {
-	suffix := filepath.Ext(path)
+	suffix := osbackend.DriftSuffix(path)
 	if !filepath.IsAbs(path) || suffix == "" || filepath.Base(path) == suffix {
 		return "", errors.New("no installed counterpart")
 	}

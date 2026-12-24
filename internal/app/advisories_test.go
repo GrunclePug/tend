@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -161,6 +162,61 @@ func TestReviewStopsAfterInput(t *testing.T) {
 	if code != exitOK || !strings.Contains(out.String(), "View diff") || len(f.stubs.CallsFor("diff")) != 0 {
 		t.Fatalf("interruption during review: exit %d, %s", code, out.String())
 	}
+}
+
+func TestReviewNumberedBackups(t *testing.T) {
+	f := newFakeFixture(t, "pacman", false)
+	f.stubs.WriteExit("diff", 1, "-new\n+old\n", "")
+	installed := f.stubs.WriteFile("app.conf", "new")
+	backup := f.stubs.WriteFile("app.conf.pacsave.1", "old")
+	f.stubs.WriteFile("gone.conf.pacsave.2", "old")
+	var out bytes.Buffer
+	code := Run(t.Context(), Env{
+		Args: []string{"--only", "post-checks"}, Stdin: strings.NewReader("1\n\n"), Stdout: &out,
+		TTY: true, StdoutTTY: true, TendBin: f.tendBin, ConfigDriftRoot: f.stubs.StateDir,
+	})
+	got := out.String()
+	calls := f.stubs.CallsFor("diff")
+	if code != exitOK || len(calls) != 1 || !strings.HasSuffix(calls[0], "-- "+installed+" "+backup) ||
+		!strings.Contains(got, `Cannot compare file 2 ("no installed counterpart")`) {
+		t.Fatalf("exit %d, diff calls %v: %s", code, calls, got)
+	}
+}
+
+func TestPartialConfigList(t *testing.T) {
+	f := newFakeFixture(t, "pacman", false)
+	for i := range 64 {
+		f.stubs.WriteFile(fmt.Sprintf("%02d.pacnew", i), "")
+	}
+	const notice, summary = "more files may need review", "config files to review: 64"
+	check := func(partial bool) {
+		t.Helper()
+		_, human, _ := f.run("check")
+		_, run, _ := f.run("--only", "post-checks")
+		if strings.Contains(human, notice) != partial || strings.Contains(run, notice) != partial ||
+			!strings.Contains(run, summary) || strings.Contains(run, summary+" (incomplete list)") != partial {
+			t.Errorf("want partial %v, got check:\n%s\nrun:\n%s", partial, human, run)
+		}
+		for _, args := range [][]string{{"check", "--json"}, {"--only", "post-checks", "--json"}} {
+			_, out, _ := f.run(args...)
+			var rep struct {
+				Advisories map[string]json.RawMessage `json:"advisories"`
+			}
+			if err := json.Unmarshal([]byte(out), &rep); err != nil {
+				t.Fatal(err)
+			}
+			var files []string
+			if err := json.Unmarshal(rep.Advisories["pacnew_files"], &files); err != nil || len(files) != 64 {
+				t.Errorf("%v: %d files, %v", args, len(files), err)
+			}
+			if got, ok := rep.Advisories["pacnew_partial"]; ok != partial || partial && string(got) != "true" {
+				t.Errorf("%v: pacnew_partial %q, want present %v", args, got, partial)
+			}
+		}
+	}
+	check(false)
+	f.stubs.WriteFile("zz.pacnew", "")
+	check(true)
 }
 
 func TestStaleRebuildFindings(t *testing.T) {

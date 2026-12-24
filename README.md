@@ -114,7 +114,9 @@ A run can finish with `completed` and still show `needs_review` under `post-chec
 
 On Arch, run `checkrebuild -v` to investigate flagged packages. The scanner can miss libraries supplied by an application's launcher or flag an optional component. Confirm a library is required and missing before using a rebuild hint. Tend never rebuilds a package based on this check.
 
-Both `tend` and `tend check` list pending or saved configuration files (`.pacnew`, `.pacsave`, `.dpkg-dist`, `.dpkg-new` and `.ucf-dist`). After a completed interactive run, enter a file number to compare the installed file with the listed copy. The `-` lines come from the installed file and the `+` lines from the copy. Choose another number to keep reviewing or press Enter to finish. Use `tend --only post-checks` to return later.
+Both `tend` and `tend check` list pending or saved configuration files (`.pacnew`, `.pacsave`, `.pacsave.N`, `.dpkg-dist`, `.dpkg-new` and `.ucf-dist`). After a completed interactive run, enter a file number to compare the installed file with the listed copy. The `-` lines come from the installed file and the `+` lines from the copy. Choose another number to keep reviewing or press Enter to finish. Use `tend --only post-checks` to return later.
+
+The list holds at most 64 files. Past that, merge or remove some and check again to see the rest. When the scan stops early, at the limit or on a timeout, the list says more files may need review, and `--json` output sets `"pacnew_partial": true` under `advisories`. Directories your user cannot read are skipped and don't count as an incomplete list.
 
 Comparisons are read-only and may show sensitive values. Tend only offers them when both input and output are terminals, after saving the report and releasing the update lock. It skips inaccessible files, symlinks and missing counterparts. It never saves diff contents. `tend check`, `--json` and `--non-interactive` never prompt for comparisons.
 
