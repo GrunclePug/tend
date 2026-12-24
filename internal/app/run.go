@@ -813,7 +813,7 @@ func (r *runner) runPackagesStage(ctx context.Context, opts runOpts, backend str
 			return report.StageResult{
 				Stage:      "packages",
 				Outcome:    outcome,
-				Summary:    report.SanitizeSummary(firstErrLine(strings.Replace(stderr, execsys.AptBusyNotice, "", 1), err), 240),
+				Summary:    report.SanitizeSummary(firstErrLine(strings.ReplaceAll(stderr, execsys.AptBusyNotice, ""), err), 240),
 				DurationMS: r.env.Now().Sub(start).Milliseconds(),
 			}
 		}

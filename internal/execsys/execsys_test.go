@@ -8,6 +8,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -133,11 +134,14 @@ func TestRunOpsValidationAndCommands(t *testing.T) {
 	if err := RunWithDeps([]string{"-proto", "1", "-op", "apt-upgrade"}, d); err != nil {
 		t.Fatalf("apt-upgrade: %v", err)
 	}
-	if len(*calls) != 2 || (*calls)[0][0] != "apt-get" || (*calls)[0][1] != "update" || (*calls)[0][2] != "--error-on=any" {
+	if len(*calls) != 3 || (*calls)[0][0] != "apt-get" || (*calls)[0][1] != "update" || (*calls)[0][2] != "--error-on=any" {
 		t.Fatalf("unexpected apt update call: %v", *calls)
 	}
-	if !strings.Contains(strings.Join((*calls)[1], " "), "--with-new-pkgs") || !strings.Contains(strings.Join((*calls)[1], " "), "DPkg::Lock::Timeout=120") {
-		t.Fatalf("unexpected apt upgrade call: %v", (*calls)[1])
+	if !strings.Contains(strings.Join((*calls)[2], " "), "--with-new-pkgs") || !strings.Contains(strings.Join((*calls)[2], " "), "DPkg::Lock::Timeout=120") {
+		t.Fatalf("unexpected apt upgrade call: %v", (*calls)[2])
+	}
+	if want := append(slices.Clone((*calls)[2]), "--download-only"); !slices.Equal((*calls)[1], want) {
+		t.Fatalf("download call = %v, want %v", (*calls)[1], want)
 	}
 	envJoined := strings.Join(*envs, " ")
 	for _, want := range []string{"DEBIAN_FRONTEND=noninteractive", "UCF_FORCE_CONFFOLD=1", "NEEDRESTART_MODE=l"} {
@@ -184,37 +188,48 @@ func TestRunOpsValidationAndCommands(t *testing.T) {
 	}
 }
 
-func TestAptUpgradeWaitsForBusyLists(t *testing.T) {
+func TestAptUpgradeWaitsForBusyApt(t *testing.T) {
 	const (
-		locked = "E: Could not get lock /var/lib/apt/lists/lock. It is held by process 122 (apt-get)\nE: Unable to lock directory /var/lib/apt/lists/\n"
-		broken = "E: Failed to fetch http://127.0.0.1/dists/nope/InRelease  Unable to connect\n"
+		lists     = "E: Could not get lock /var/lib/apt/lists/lock. It is held by process 122 (apt-get)\nE: Unable to lock directory /var/lib/apt/lists/\n"
+		downloads = "E: Could not get lock /var/cache/apt/archives/lock. It is held by process 122 (apt-get)\nE: Unable to lock directory /var/cache/apt/archives/\n"
+		broken    = "E: Failed to fetch http://127.0.0.1/dists/nope/InRelease  Unable to connect\n"
 	)
 	for _, tt := range []struct {
-		name       string
-		updates    []string // stderr of each apt-get update; empty succeeds, the last one repeats
-		wantCalls  int      // apt-get update attempts
+		name string
+		// Stderr of each attempt; empty succeeds, the last one repeats.
+		update, download, install []string
+		// Attempts at update, download and install.
+		wantCalls  [3]int
 		wantWait   time.Duration
 		wantStderr string
 		wantErr    bool
 	}{
-		{name: "free", updates: []string{""}, wantCalls: 1},
-		{name: "busy then free", updates: []string{locked, locked, ""}, wantCalls: 3, wantWait: 10 * time.Second, wantStderr: AptBusyNotice},
-		{name: "always busy", updates: []string{locked}, wantCalls: 25, wantWait: 2 * time.Minute, wantStderr: AptBusyNotice + locked, wantErr: true},
-		{name: "broken source", updates: []string{broken}, wantCalls: 1, wantStderr: broken, wantErr: true},
-		{name: "busy then broken source", updates: []string{locked, broken}, wantCalls: 2, wantWait: 5 * time.Second, wantStderr: AptBusyNotice + broken, wantErr: true},
+		{name: "free", wantCalls: [3]int{1, 1, 1}},
+		{name: "lists busy", update: []string{lists, lists, ""}, wantCalls: [3]int{3, 1, 1}, wantWait: 10 * time.Second, wantStderr: AptBusyNotice},
+		{name: "lists always busy", update: []string{lists}, wantCalls: [3]int{25, 0, 0}, wantWait: 2 * time.Minute, wantStderr: AptBusyNotice + lists, wantErr: true},
+		{name: "broken source", update: []string{broken}, wantCalls: [3]int{1, 0, 0}, wantStderr: broken, wantErr: true},
+		{name: "lists busy then broken source", update: []string{lists, broken}, wantCalls: [3]int{2, 0, 0}, wantWait: 5 * time.Second, wantStderr: AptBusyNotice + broken, wantErr: true},
+		{name: "downloads busy", download: []string{downloads, ""}, wantCalls: [3]int{1, 2, 1}, wantWait: 5 * time.Second, wantStderr: AptBusyNotice},
+		{name: "downloads always busy", download: []string{downloads}, wantCalls: [3]int{1, 25, 0}, wantWait: 2 * time.Minute, wantStderr: AptBusyNotice + downloads, wantErr: true},
+		{name: "install is never repeated", install: []string{downloads}, wantCalls: [3]int{1, 1, 1}, wantStderr: downloads, wantErr: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d, _, _ := fakeDeps(t, t.TempDir())
 			var stderr bytes.Buffer
 			d.Stderr = &stderr
-			updates, upgrades := 0, 0
+			var calls [3]int
 			d.RunCmd = func(name string, args []string, extraEnv []string, stderr io.Writer) error {
-				if args[0] == "upgrade" {
-					upgrades++
+				i, msgs := 2, tt.install
+				if args[0] == "update" {
+					i, msgs = 0, tt.update
+				} else if slices.Contains(args, "--download-only") {
+					i, msgs = 1, tt.download
+				}
+				calls[i]++
+				if len(msgs) == 0 {
 					return nil
 				}
-				msg := tt.updates[min(updates, len(tt.updates)-1)]
-				updates++
+				msg := msgs[min(calls[i], len(msgs))-1]
 				if msg == "" {
 					return nil
 				}
@@ -233,12 +248,8 @@ func TestAptUpgradeWaitsForBusyLists(t *testing.T) {
 					t.Errorf("waited %v, want %v", waited, tt.wantWait)
 				}
 			})
-			wantUpgrades := 1
-			if tt.wantErr {
-				wantUpgrades = 0
-			}
-			if updates != tt.wantCalls || upgrades != wantUpgrades {
-				t.Errorf("updates = %d, upgrades = %d, want %d and %d", updates, upgrades, tt.wantCalls, wantUpgrades)
+			if calls != tt.wantCalls {
+				t.Errorf("update, download and install attempts = %v, want %v", calls, tt.wantCalls)
 			}
 			if stderr.String() != tt.wantStderr {
 				t.Errorf("stderr = %q, want %q", stderr.String(), tt.wantStderr)
