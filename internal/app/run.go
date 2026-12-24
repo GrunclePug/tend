@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -21,7 +22,6 @@ import (
 
 	"github.com/grunclepug/tend/internal/config"
 	"github.com/grunclepug/tend/internal/dotgit"
-	"github.com/grunclepug/tend/internal/execsys"
 	"github.com/grunclepug/tend/internal/osbackend"
 	"github.com/grunclepug/tend/internal/report"
 )
@@ -813,7 +813,7 @@ func (r *runner) runPackagesStage(ctx context.Context, opts runOpts, backend str
 			return report.StageResult{
 				Stage:      "packages",
 				Outcome:    outcome,
-				Summary:    report.SanitizeSummary(firstErrLine(strings.Replace(stderr, execsys.AptBusyNotice, "", 1), err), 240),
+				Summary:    report.SanitizeSummary(aptErrLine(stderr, err), 240),
 				DurationMS: r.env.Now().Sub(start).Milliseconds(),
 			}
 		}
@@ -2057,6 +2057,17 @@ func isSudoError(s string) bool {
 		strings.Contains(low, "password is required") ||
 		strings.Contains(low, "not allowed to execute") ||
 		strings.Contains(low, "may not run sudo")
+}
+
+// aptErrorRe matches an error from apt or, when apt printed none, the one that
+// exec-system ends with. Warnings and the notice that apt is busy come first.
+var aptErrorRe = regexp.MustCompile(`(?m)^(E: |tend: apt-get ).*`)
+
+func aptErrLine(stderr string, err error) string {
+	if line := aptErrorRe.FindString(stderr); line != "" {
+		return line
+	}
+	return firstErrLine(stderr, err)
 }
 
 func firstErrLine(stderr string, err error) string {

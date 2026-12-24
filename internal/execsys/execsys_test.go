@@ -198,10 +198,10 @@ func TestAptUpgradeWaitsForBusyLists(t *testing.T) {
 		wantErr    bool
 	}{
 		{name: "free", updates: []string{""}, wantCalls: 1},
-		{name: "busy then free", updates: []string{locked, locked, ""}, wantCalls: 3, wantWait: 10 * time.Second, wantStderr: AptBusyNotice},
-		{name: "always busy", updates: []string{locked}, wantCalls: 25, wantWait: 2 * time.Minute, wantStderr: AptBusyNotice + locked, wantErr: true},
+		{name: "busy then free", updates: []string{locked, locked, ""}, wantCalls: 3, wantWait: 10 * time.Second, wantStderr: aptBusyNotice},
+		{name: "always busy", updates: []string{locked}, wantCalls: 25, wantWait: 2 * time.Minute, wantStderr: aptBusyNotice + locked, wantErr: true},
 		{name: "broken source", updates: []string{broken}, wantCalls: 1, wantStderr: broken, wantErr: true},
-		{name: "busy then broken source", updates: []string{locked, broken}, wantCalls: 2, wantWait: 5 * time.Second, wantStderr: AptBusyNotice + broken, wantErr: true},
+		{name: "busy then broken source", updates: []string{locked, broken}, wantCalls: 2, wantWait: 5 * time.Second, wantStderr: aptBusyNotice + broken, wantErr: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d, _, _ := fakeDeps(t, t.TempDir())

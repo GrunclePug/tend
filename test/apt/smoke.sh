@@ -45,21 +45,24 @@ EOF
 
     # Verify tend check --probe-sudo --json works cleanly (zero-config default).
     out=$(su - tester -c "/usr/local/bin/tend check --probe-sudo --json")
-    echo "$out" | grep -q "\"schema_version\": 2"
-    echo "$out" | grep -q "\"tend_bin\": \"/usr/local/bin/tend\""
-    echo "$out" | grep -q "\"os_backend\": \"apt\""
-    echo "$out" | grep -q "\"sudo_ready\": true"
+    grep -q "\"schema_version\": 2" <<<"$out"
+    grep -q "\"tend_bin\": \"/usr/local/bin/tend\"" <<<"$out"
+    grep -q "\"os_backend\": \"apt\"" <<<"$out"
+    grep -q "\"sudo_ready\": true" <<<"$out"
 
     # Verify apt-upgrade waits while another apt-get holds the package lists.
     # Everything is held back: this tests the wait, not an upgrade.
     upgrade="sudo -n /usr/local/bin/tend exec-system -proto 1 -op apt-upgrade"
     notice="tend: apt is busy, waiting for it to finish"
     dpkg-query -W -f "\${Package}\n" | xargs apt-mark hold >/dev/null
+    # A hook that leaves a process behind must not keep apt-upgrade from ending.
+    echo "APT::Update::Post-Invoke { \"sleep 300 &\"; };" >/etc/apt/apt.conf.d/99smoke
     apt-get update -qq -o "APT::Update::Pre-Invoke::=sleep 6" &
     sleep 2
-    err=$(su - tester -c "$upgrade" 2>&1 >/dev/null)
+    err=$(timeout 120 su - tester -c "$upgrade" 2>&1 >/dev/null)
+    rm /etc/apt/apt.conf.d/99smoke
     wait
-    echo "$err" | grep -qx "$notice"
+    grep -qx "$notice" <<<"$err"
 
     # Verify a broken package source fails with the message from apt, without waiting.
     echo "deb [trusted=yes] file:/nonexistent ./" >/etc/apt/sources.list.d/broken.list
@@ -67,8 +70,8 @@ EOF
       echo "ERROR: apt-upgrade succeeded with a broken package source!" >&2
       exit 1
     fi
-    echo "$err" | grep -q "^E: .*file:/nonexistent"
-    if echo "$err" | grep -qx "$notice"; then
+    grep -q "^E: .*file:/nonexistent" <<<"$err"
+    if grep -qx "$notice" <<<"$err"; then
       echo "ERROR: apt-upgrade waited for a broken package source!" >&2
       exit 1
     fi

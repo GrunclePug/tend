@@ -16,7 +16,6 @@ import (
 	"github.com/grunclepug/rig/flock"
 	"github.com/grunclepug/rig/teststub"
 
-	"github.com/grunclepug/tend/internal/execsys"
 	"github.com/grunclepug/tend/internal/report"
 )
 
@@ -480,29 +479,45 @@ func TestYaySkippedInNonInteractiveMode(t *testing.T) {
 	}
 }
 
-func TestAptFailureSummarySkipsBusyNotice(t *testing.T) {
-	f := newFakeFixture(t, "apt", false)
-	f.stubs.Write("sudo", `for a in "$@"; do
-  if [ "$a" = "probe" ]; then echo "ok"; exit 0; fi
-done
-echo "`+strings.TrimSpace(execsys.AptBusyNotice)+`" >&2
-echo "E: Failed to fetch http://127.0.0.1/InRelease" >&2
+func TestAptFailureSummary(t *testing.T) {
+	const (
+		busy    = "tend: apt is busy, waiting for it to finish\n"
+		warning = "W: Target Packages (Packages) is configured multiple times\n"
+	)
+	for _, tt := range []struct {
+		name, stderr, want string
+		outcome            report.Outcome
+	}{
+		{"error", "E: Failed to fetch x\nE: Some index files failed\ntend: apt-get update: exit status 100\n", "E: Failed to fetch x", report.OutcomeFailed},
+		{"after a notice and warnings", busy + warning + "E: Failed to fetch x\n" + warning + "tend: apt-get update: exit status 100\n", "E: Failed to fetch x", report.OutcomeFailed},
+		{"no message from apt", busy + warning + "tend: apt-get upgrade: signal: killed\n", "tend: apt-get upgrade: signal: killed", report.OutcomeFailed},
+		{"refused", "tend: exec-system: refusing apt-upgrade\n", "tend: exec-system: refusing apt-upgrade", report.OutcomeFailed},
+		{"sudo", "sudo: a password is required\n", "sudo: a password is required", report.OutcomeBlocked},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFakeFixture(t, "apt", false)
+			f.stubs.Write("sudo", `case "$*" in *probe) echo ok; exit 0 ;; esac
+cat >&2 <<'EOT'
+`+tt.stderr+`EOT
 exit 1`)
+			f.stubs.PassThrough("cat")
 
-	code, stdout, stderr := f.run("run", "--non-interactive", "--json")
-	if code == 0 {
-		t.Fatalf("expected a failed run: %s", stdout)
-	}
-	var rep report.RunReport
-	if err := json.Unmarshal([]byte(stdout), &rep); err != nil {
-		t.Fatal(err)
-	}
-	i := slices.IndexFunc(rep.Stages, func(s report.StageResult) bool { return s.Stage == "packages" })
-	if i < 0 || rep.Stages[i].Outcome != report.OutcomeFailed || rep.Stages[i].Summary != "E: Failed to fetch http://127.0.0.1/InRelease" {
-		t.Fatalf("unexpected packages stage in %+v", rep.Stages)
-	}
-	if !strings.Contains(stderr, execsys.AptBusyNotice) {
-		t.Fatalf("busy notice not shown while waiting: %q", stderr)
+			code, stdout, stderr := f.run("run", "--non-interactive", "--json")
+			if code == 0 {
+				t.Fatalf("expected a failed run: %s", stdout)
+			}
+			var rep report.RunReport
+			if err := json.Unmarshal([]byte(stdout), &rep); err != nil {
+				t.Fatal(err)
+			}
+			i := slices.IndexFunc(rep.Stages, func(s report.StageResult) bool { return s.Stage == "packages" })
+			if i < 0 || rep.Stages[i].Outcome != tt.outcome || rep.Stages[i].Summary != tt.want {
+				t.Errorf("packages stage in %+v, want %s: %q", rep.Stages, tt.outcome, tt.want)
+			}
+			if !strings.Contains(stderr, tt.stderr) {
+				t.Errorf("stderr not passed on: %q", stderr)
+			}
+		})
 	}
 }
 
