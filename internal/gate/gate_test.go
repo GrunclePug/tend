@@ -215,3 +215,22 @@ func FuzzParse(f *testing.F) {
 		}
 	})
 }
+
+// Backplane tries the other path for arcus after 127, and only then.
+func TestNotInstalled(t *testing.T) {
+	tried := 0
+	for _, bin := range []string{"/usr/bin/arcus", "/usr/local/bin/arcus"} {
+		if _, err := os.Lstat(bin); err == nil {
+			continue // it would start in place of this test
+		}
+		tried++
+		t.Setenv("SSH_ORIGINAL_COMMAND", bin+" status -json")
+		var stderr strings.Builder
+		if code := Run(nil, &stderr); code != 127 || !strings.Contains(stderr.String(), bin+": not installed") {
+			t.Errorf("%s: exit %d, %q", bin, code, stderr.String())
+		}
+	}
+	if tried == 0 {
+		t.Skip("arcus is in both places here")
+	}
+}

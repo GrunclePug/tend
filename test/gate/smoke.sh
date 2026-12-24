@@ -43,8 +43,19 @@ touch /tmp/owned"
   refused -s $host sftp
   if run -tt $host true 2>/dev/null; then echo "ERROR: got a terminal" >&2; exit 1; fi
   [ ! -e /tmp/owned ]
-  status=0; run $host "/usr/bin/tend check --json" 2>/dev/null || status=$?
-  [ $status = 127 ]
+  # Backplane tries the other path of a program after 127.
+  missing() {
+    local status=0
+    run $host "$1" 2>/dev/null || status=$?
+    [ $status = 127 ] || { echo "ERROR: exit $status instead of 127 for: $1" >&2; exit 1; }
+  }
+  missing "/usr/bin/tend check --json"
+  missing "/usr/bin/arcus status -json"
+  missing "/usr/local/bin/arcus status -json"
+  printf "#!/bin/sh\necho started \"\$@\"\n" >/usr/bin/arcus
+  chmod 755 /usr/bin/arcus
+  [ "$(run $host "/usr/bin/arcus status -json")" = "started status -json" ]
+  missing "/usr/local/bin/arcus status -json"
 
   key "restrict,command=\"$tend gate --read-only\""
   run $host "$tend check --json" | grep -q "\"schema_version\": 2"
