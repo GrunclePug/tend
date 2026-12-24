@@ -28,8 +28,8 @@ const (
 	aptBusyPause = 5 * time.Second
 )
 
-// aptBusyNotice is written to stderr once when apt-upgrade starts to wait.
-const aptBusyNotice = "tend: apt is busy, waiting for it to finish\n"
+// AptBusyNotice is written to stderr once when apt-upgrade starts to wait.
+const AptBusyNotice = "tend: apt is busy, waiting for it to finish\n"
 
 var (
 	pkgNameRe    = regexp.MustCompile(`^[a-z0-9@_+][a-z0-9@._+-]*$`)
@@ -204,7 +204,7 @@ func aptUpdate(d Deps, env []string) error {
 			return err
 		}
 		if attempt == 1 {
-			fmt.Fprint(d.Stderr, aptBusyNotice)
+			fmt.Fprint(d.Stderr, AptBusyNotice)
 		}
 		time.Sleep(aptBusyPause)
 	}
