@@ -28,8 +28,8 @@ const (
 	aptBusyPause = 5 * time.Second
 )
 
-// aptBusyNotice is written to stderr each time apt-upgrade starts to wait.
-const aptBusyNotice = "tend: apt is busy, waiting for it to finish\n"
+// AptBusyNotice is written to stderr each time apt-upgrade starts to wait.
+const AptBusyNotice = "tend: apt is busy, waiting for it to finish\n"
 
 var (
 	pkgNameRe    = regexp.MustCompile(`^[a-z0-9@_+][a-z0-9@._+-]*$`)
@@ -207,21 +207,21 @@ func aptUpdate(d Deps, env []string) error {
 			return err
 		}
 		if attempt == 1 {
-			fmt.Fprint(d.Stderr, aptBusyNotice)
+			fmt.Fprint(d.Stderr, AptBusyNotice)
 		}
 		time.Sleep(aptBusyPause)
 	}
 }
 
-// waitForAptDownloads waits while another process holds apt's download lock,
-// which DPkg::Lock::Timeout doesn't cover. If it is still held after
-// aptBusyWait, apt-get upgrade fails on it at once and says so.
+// waitForAptDownloads waits up to aptBusyWait while another process holds apt's
+// download lock, which DPkg::Lock::Timeout doesn't cover. The upgrade follows
+// either way, and apt reports a lock that is still held or was taken since.
 func waitForAptDownloads(d Deps) {
-	if !d.AptFetching() {
-		return
-	}
-	fmt.Fprint(d.Stderr, aptBusyNotice)
-	for start := time.Now(); time.Since(start) < aptBusyWait && d.AptFetching(); {
+	start := time.Now()
+	for waiting := false; time.Since(start) < aptBusyWait && d.AptFetching(); waiting = true {
+		if !waiting {
+			fmt.Fprint(d.Stderr, AptBusyNotice)
+		}
 		time.Sleep(aptBusyPause)
 	}
 }

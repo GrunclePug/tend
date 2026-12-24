@@ -16,6 +16,7 @@ import (
 	"github.com/grunclepug/rig/flock"
 	"github.com/grunclepug/rig/teststub"
 
+	"github.com/grunclepug/tend/internal/execsys"
 	"github.com/grunclepug/tend/internal/report"
 )
 
@@ -481,7 +482,7 @@ func TestYaySkippedInNonInteractiveMode(t *testing.T) {
 
 func TestAptFailureSummary(t *testing.T) {
 	const (
-		busy    = "tend: apt is busy, waiting for it to finish\n"
+		busy    = execsys.AptBusyNotice
 		warning = "W: Target Packages (Packages) is configured multiple times\n"
 	)
 	for _, tt := range []struct {
@@ -491,6 +492,8 @@ func TestAptFailureSummary(t *testing.T) {
 		{"error", "E: Failed to fetch x\nE: Some index files failed\ntend: apt-get update: exit status 100\n", "E: Failed to fetch x", report.OutcomeFailed},
 		{"after a notice and warnings", busy + warning + "E: Failed to fetch x\n" + warning + "tend: apt-get update: exit status 100\n", "E: Failed to fetch x", report.OutcomeFailed},
 		{"no message from apt", busy + warning + "tend: apt-get upgrade: signal: killed\n", "tend: apt-get upgrade: signal: killed", report.OutcomeFailed},
+		{"killed while waiting", busy, "exit status 1", report.OutcomeFailed},
+		{"refused after a sudo warning", "sudo: unable to resolve host x\ntend: exec-system: refusing apt-upgrade\n", "tend: exec-system: refusing apt-upgrade", report.OutcomeBlocked},
 		{"refused", "tend: exec-system: refusing apt-upgrade\n", "tend: exec-system: refusing apt-upgrade", report.OutcomeFailed},
 		{"sudo", "sudo: a password is required\n", "sudo: a password is required", report.OutcomeBlocked},
 	} {

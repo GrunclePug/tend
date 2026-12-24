@@ -59,7 +59,7 @@ EOF
     echo "APT::Update::Post-Invoke { \"sleep 300 &\"; };" >/etc/apt/apt.conf.d/99smoke
     apt-get update -qq -o "APT::Update::Pre-Invoke::=sleep 6" &
     sleep 2
-    err=$(timeout 120 su - tester -c "$upgrade" 2>&1 >/dev/null)
+    err=$(timeout 120 su - tester -c "$upgrade" 2>&1 >/dev/null) || { echo "$err" >&2; exit 1; }
     rm /etc/apt/apt.conf.d/99smoke
     wait
     grep -qx "$notice" <<<"$err"
@@ -81,7 +81,7 @@ EOF
     } >/tmp/repo/Packages
     echo "deb [trusted=yes] file:/tmp/repo ./" >/etc/apt/sources.list.d/smoke.list
     perl -MFcntl -e "open(F, q(>), q(/var/cache/apt/archives/lock)) or die; \$l = pack(q(s! s! x4 q q i x4), F_WRLCK, 0, 0, 0, 0); fcntl(F, F_SETLK, \$l) or die; sleep 10" &
-    err=$(su - tester -c "$upgrade" 2>&1 >/dev/null)
+    err=$(su - tester -c "$upgrade" 2>&1 >/dev/null) || { echo "$err" >&2; exit 1; }
     wait
     grep -qx "$notice" <<<"$err"
     dpkg-query -W -f "\${Version}" tend-smoke | grep -qx 2
