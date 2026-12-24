@@ -12,7 +12,6 @@ import (
 	"os/user"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -23,13 +22,13 @@ import (
 
 const ProtocolVersion = "1"
 
-// How long to wait for another apt process to release its lock.
+// How long to wait for another apt process to release the package lists.
 const (
 	aptBusyWait  = 2 * time.Minute
 	aptBusyPause = 5 * time.Second
 )
 
-// AptBusyNotice is written to stderr each time apt-upgrade starts to wait.
+// AptBusyNotice is written to stderr once when apt-upgrade starts to wait.
 const AptBusyNotice = "tend: apt is busy, waiting for it to finish\n"
 
 var (
@@ -140,7 +139,7 @@ func RunWithDeps(args []string, d Deps) error {
 			"UCF_FORCE_CONFFOLD=1",
 			"NEEDRESTART_MODE=l",
 		}
-		if err := aptWhenFree(d, aptEnv, "update", "--error-on=any"); err != nil {
+		if err := aptUpdate(d, aptEnv); err != nil {
 			return fmt.Errorf("apt-get update: %w", err)
 		}
 		upgradeArgs := []string{
@@ -150,11 +149,6 @@ func RunWithDeps(args []string, d Deps) error {
 			"-o", "Dpkg::Options::=--force-confdef",
 			"-o", "Dpkg::Options::=--force-confold",
 			"-o", "DPkg::Lock::Timeout=120",
-		}
-		// The lock timeout covers dpkg's locks, not the one on downloads. Download
-		// first, so that the command that installs packages is never repeated.
-		if err := aptWhenFree(d, aptEnv, append(slices.Clone(upgradeArgs), "--download-only")...); err != nil {
-			return fmt.Errorf("apt-get upgrade --download-only: %w", err)
 		}
 		if err := d.RunCmd("apt-get", upgradeArgs, aptEnv, d.Stderr); err != nil {
 			return fmt.Errorf("apt-get upgrade: %w", err)
@@ -195,15 +189,14 @@ func RunWithDeps(args []string, d Deps) error {
 	}
 }
 
-// aptWhenFree runs an apt-get command that installs nothing. While another
-// process holds the lock on the package lists or on downloads, apt-get fails at
-// once (it ignores DPkg::Lock::Timeout there), so try again until aptBusyWait
-// is over. Only the last attempt's errors are printed.
-func aptWhenFree(d Deps, env []string, args ...string) error {
+// aptUpdate refreshes the package lists. While another process holds their
+// lock, apt-get update fails at once (it ignores DPkg::Lock::Timeout), so try
+// again until aptBusyWait is over. Only the last attempt's errors are printed.
+func aptUpdate(d Deps, env []string) error {
 	start := time.Now()
 	for attempt := 1; ; attempt++ {
 		var stderr bytes.Buffer
-		err := d.RunCmd("apt-get", args, env, &stderr)
+		err := d.RunCmd("apt-get", []string{"update", "--error-on=any"}, env, &stderr)
 		// main scrubs the environment, so apt's messages are always in English.
 		busy := err != nil && bytes.Contains(stderr.Bytes(), []byte("Could not get lock "))
 		if !busy || time.Since(start) >= aptBusyWait {
