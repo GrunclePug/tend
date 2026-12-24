@@ -90,6 +90,7 @@ func fakeDeps(t *testing.T, home string) (Deps, *[][]string, *[]string) {
 			return &user.User{Uid: uidStr, Username: "alice", HomeDir: home}, nil
 		},
 		IsProxmox:    func() bool { return false },
+		AptFetching:  func() bool { return false },
 		StageBaseDir: t.TempDir(),
 		RunCmd: func(name string, args []string, extraEnv []string, stderr io.Writer) error {
 			calls = append(calls, append([]string{name}, args...))
@@ -239,6 +240,42 @@ func TestAptUpgradeWaitsForBusyLists(t *testing.T) {
 			}
 			if updates != tt.wantCalls || upgrades != wantUpgrades {
 				t.Errorf("updates = %d, upgrades = %d, want %d and %d", updates, upgrades, tt.wantCalls, wantUpgrades)
+			}
+			if stderr.String() != tt.wantStderr {
+				t.Errorf("stderr = %q, want %q", stderr.String(), tt.wantStderr)
+			}
+		})
+	}
+}
+
+func TestAptUpgradeWaitsForDownloads(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		busy       time.Duration // how long another process holds the lock
+		wantWait   time.Duration
+		wantStderr string
+	}{
+		{name: "free"},
+		{name: "busy", busy: 7 * time.Second, wantWait: 10 * time.Second, wantStderr: aptBusyNotice},
+		{name: "always busy", busy: time.Hour, wantWait: 2 * time.Minute, wantStderr: aptBusyNotice},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			d, calls, _ := fakeDeps(t, t.TempDir())
+			var stderr bytes.Buffer
+			d.Stderr = &stderr
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				d.AptFetching = func() bool { return time.Since(start) < tt.busy }
+				if err := RunWithDeps([]string{"-proto", "1", "-op", "apt-upgrade"}, d); err != nil {
+					t.Error(err)
+				}
+				if waited := time.Since(start); waited != tt.wantWait {
+					t.Errorf("waited %v, want %v", waited, tt.wantWait)
+				}
+			})
+			// The upgrade runs once in every case, and apt reports a lock that is still held.
+			if len(*calls) != 2 || (*calls)[0][1] != "update" || (*calls)[1][1] != "upgrade" {
+				t.Errorf("calls = %v, want one update and one upgrade", *calls)
 			}
 			if stderr.String() != tt.wantStderr {
 				t.Errorf("stderr = %q, want %q", stderr.String(), tt.wantStderr)

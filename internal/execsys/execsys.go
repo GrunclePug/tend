@@ -22,13 +22,13 @@ import (
 
 const ProtocolVersion = "1"
 
-// How long to wait for another apt process to release the package lists.
+// How long to wait for another apt process to release its lock.
 const (
 	aptBusyWait  = 2 * time.Minute
 	aptBusyPause = 5 * time.Second
 )
 
-// aptBusyNotice is written to stderr once when apt-upgrade starts to wait.
+// aptBusyNotice is written to stderr each time apt-upgrade starts to wait.
 const aptBusyNotice = "tend: apt is busy, waiting for it to finish\n"
 
 var (
@@ -43,7 +43,8 @@ type Deps struct {
 	Getenv       func(string) string
 	LookupUID    func(uid string) (*user.User, error)
 	IsProxmox    func() bool
-	StageBaseDir string // defaults to /var/tmp
+	AptFetching  func() bool // another process holds apt's download lock
+	StageBaseDir string      // defaults to /var/tmp
 	RunCmd       func(name string, args []string, extraEnv []string, stderr io.Writer) error
 	Stdout       io.Writer
 	Stderr       io.Writer
@@ -55,6 +56,7 @@ func defaultDeps(stdout, stderr io.Writer) Deps {
 		Getenv:       os.Getenv,
 		LookupUID:    user.LookupId,
 		IsProxmox:    detectProxmoxRoot,
+		AptFetching:  aptFetching,
 		StageBaseDir: "/var/tmp",
 		RunCmd: func(name string, args []string, extraEnv []string, stderr io.Writer) error {
 			bin := name
@@ -150,6 +152,7 @@ func RunWithDeps(args []string, d Deps) error {
 			"-o", "Dpkg::Options::=--force-confold",
 			"-o", "DPkg::Lock::Timeout=120",
 		}
+		waitForAptDownloads(d)
 		if err := d.RunCmd("apt-get", upgradeArgs, aptEnv, d.Stderr); err != nil {
 			return fmt.Errorf("apt-get upgrade: %w", err)
 		}
@@ -208,6 +211,30 @@ func aptUpdate(d Deps, env []string) error {
 		}
 		time.Sleep(aptBusyPause)
 	}
+}
+
+// waitForAptDownloads waits while another process holds apt's download lock,
+// which DPkg::Lock::Timeout doesn't cover. If it is still held after
+// aptBusyWait, apt-get upgrade fails on it at once and says so.
+func waitForAptDownloads(d Deps) {
+	if !d.AptFetching() {
+		return
+	}
+	fmt.Fprint(d.Stderr, aptBusyNotice)
+	for start := time.Now(); time.Since(start) < aptBusyWait && d.AptFetching(); {
+		time.Sleep(aptBusyPause)
+	}
+}
+
+func aptFetching() bool {
+	f, err := os.Open("/var/cache/apt/archives/lock")
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	lock := syscall.Flock_t{Type: syscall.F_WRLCK}
+	err = syscall.FcntlFlock(f.Fd(), syscall.F_GETLK, &lock)
+	return err == nil && lock.Type != syscall.F_UNLCK
 }
 
 func runPacmanInstallAUR(rels []string, sudoHome string, sudoUID uint32, d Deps) error {

@@ -15,7 +15,7 @@ A configurable multi-distro system update workflow manager for Arch Linux, Debia
 * **Optional dotfiles, `arcus`, and AUR integration**: fast-forward dotfiles sync with deterministic 6-column `aurlock` approval merging (derived automatically from `~/.config/aurlock/approved`), `arcus apply` / `--plan-hash` support, and `aurlock` (unattended or interactive) plus `yay`/`paru` (interactive only).
 * **Scoped root boundary**: `tend exec-system` runs ahead of config loading, scrubs its environment, parses strict positional arguments, and only executes fixed OS package operations — never user commands from `config.toml`.
 * **Disconnect-safe unattended runs**: absorbs `SIGHUP`/`SIGPIPE` in `--non-interactive`/`--json` mode, isolates transactions from SSH drops, and persists atomic run state under `~/.local/state/tend/runs/`.
-* **Waits for a busy `apt`**: unattended runs on Debian and Ubuntu wait up to two minutes while another process, such as `apt-daily.timer`, refreshes the package lists.
+* **Waits for a busy `apt`**: unattended runs on Debian and Ubuntu wait up to two minutes while another process, such as `apt-daily.timer`, refreshes the package lists or downloads packages.
 * **Single static binary**: pure Go (`CGO_ENABLED=0`) with TOML configuration and shared OS helpers from `github.com/grunclepug/rig`.
 
 ## Installation

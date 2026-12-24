@@ -64,6 +64,28 @@ EOF
     wait
     grep -qx "$notice" <<<"$err"
 
+    # Verify apt-upgrade waits for the lock on downloads, then upgrades. A local
+    # package is the only source, so the mirrors cannot outlast the lock.
+    rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*
+    mkdir -p /tmp/repo/smoke/DEBIAN
+    for v in 1 2; do
+      printf "Package: tend-smoke\nVersion: %s\nArchitecture: all\nMaintainer: none\nDescription: test\n" "$v" >/tmp/repo/smoke/DEBIAN/control
+      dpkg-deb -b /tmp/repo/smoke "/tmp/repo/$v.deb" >/dev/null
+    done
+    dpkg -i /tmp/repo/1.deb >/dev/null
+    {
+      cat /tmp/repo/smoke/DEBIAN/control
+      echo "Filename: ./2.deb"
+      echo "Size: $(stat -c %s /tmp/repo/2.deb)"
+      echo "SHA256: $(sha256sum /tmp/repo/2.deb | cut -d" " -f1)"
+    } >/tmp/repo/Packages
+    echo "deb [trusted=yes] file:/tmp/repo ./" >/etc/apt/sources.list.d/smoke.list
+    perl -MFcntl -e "open(F, q(>), q(/var/cache/apt/archives/lock)) or die; \$l = pack(q(s! s! x4 q q i x4), F_WRLCK, 0, 0, 0, 0); fcntl(F, F_SETLK, \$l) or die; sleep 10" &
+    err=$(su - tester -c "$upgrade" 2>&1 >/dev/null)
+    wait
+    grep -qx "$notice" <<<"$err"
+    dpkg-query -W -f "\${Version}" tend-smoke | grep -qx 2
+
     # Verify a broken package source fails with the message from apt, without waiting.
     echo "deb [trusted=yes] file:/nonexistent ./" >/etc/apt/sources.list.d/broken.list
     if err=$(su - tester -c "$upgrade" 2>&1 >/dev/null); then
