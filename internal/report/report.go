@@ -134,6 +134,7 @@ type RunReport struct {
 	Approvals     ApprovalSync  `json:"approvals"`
 	NeedsApproval []AURPending  `json:"needs_approval,omitempty"`
 	Advisories    Advisories    `json:"advisories"`
+	RunStateError string        `json:"run_state_error,omitempty"` // why the final report was not saved; never in a saved report
 }
 
 type CheckReport struct {

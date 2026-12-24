@@ -58,6 +58,8 @@ type runner struct {
 	configHome string
 	stateHome  string
 	waitDelay  time.Duration
+
+	checkpointFailed bool // a failed checkpoint has been logged
 }
 
 // Run dispatches a tend CLI invocation and returns the process exit code.

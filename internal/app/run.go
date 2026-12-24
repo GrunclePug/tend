@@ -196,10 +196,10 @@ func (r *runner) runCmd(ctx context.Context, args []string) int {
 		runtime.KeepAlive(lk)
 	}()
 
-	_ = report.WriteRunState(r.tendStateDir(), rep)
+	r.checkpoint(rep)
 	recordStage := func(st report.StageResult) {
 		rep.Stages = append(rep.Stages, st)
-		_ = report.WriteRunState(r.tendStateDir(), rep)
+		r.checkpoint(rep)
 	}
 
 	var repo *dotgit.Repo
@@ -458,7 +458,7 @@ func (r *runner) runUserSteps(ctx context.Context, opts runOpts, steps []config.
 		}
 		st := r.runSingleStep(ctx, opts, step)
 		rep.Stages = append(rep.Stages, st)
-		_ = report.WriteRunState(r.tendStateDir(), *rep)
+		r.checkpoint(*rep)
 		if st.Outcome == report.OutcomeFailed && step.Required {
 			for _, rem := range steps[i+1:] {
 				rep.Stages = append(rep.Stages, report.StageResult{
@@ -566,13 +566,28 @@ func computeOverallStatus(stages []report.StageResult, cfg config.Config) string
 	return "completed"
 }
 
+// checkpoint saves the report of a run in progress. A failure is logged once,
+// because the later stages usually hit it too, and never stops the run.
+func (r *runner) checkpoint(rep report.RunReport) {
+	err := report.WriteRunState(r.tendStateDir(), rep)
+	if err != nil && !r.checkpointFailed {
+		r.checkpointFailed = true
+		r.logf("tend: could not save run progress: %v", err)
+	}
+}
+
+// finishRun saves and prints the final report. A failed save is reported next to
+// the result and changes neither the status nor the exit code, so no caller
+// repeats an update that went through.
 func (r *runner) finishRun(opts runOpts, rep report.RunReport, persist bool) int {
 	now := r.env.Now().UTC()
 	if rep.FinishedAt == nil {
 		rep.FinishedAt = &now
 	}
 	if persist {
-		_ = report.WriteRunState(r.tendStateDir(), rep)
+		if err := report.WriteRunState(r.tendStateDir(), rep); err != nil {
+			rep.RunStateError = report.SanitizeSummary(err.Error(), 500)
+		}
 	}
 
 	if opts.jsonOut {
@@ -1441,6 +1456,9 @@ func (r *runner) printHumanSummary(rep report.RunReport) {
 	}
 	if rep.Advisories.DualBinaryWarning != "" {
 		fmt.Fprintf(r.stdout, "\nWarning: %s\n", rep.Advisories.DualBinaryWarning)
+	}
+	if rep.RunStateError != "" {
+		fmt.Fprintf(r.stdout, "\nWarning: this run's report was not saved: %s\n", rep.RunStateError)
 	}
 	if len(rep.NeedsApproval) > 0 {
 		fmt.Fprintf(r.stdout, "\nAUR packages awaiting review:\n")

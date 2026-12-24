@@ -868,3 +868,90 @@ exit 0`, arcusArgsFile, strings.Repeat("a", 64), arcusModeFile, strings.Repeat("
 		t.Fatalf("expected dirty README.md in check report Dot, got %+v", chk.Dot)
 	}
 }
+
+func TestFailedReportWritesAreReported(t *testing.T) {
+	const (
+		progressMsg = "could not save run progress"
+		summaryMsg  = "Warning: this run's report was not saved: "
+	)
+	for _, tc := range []struct {
+		name         string
+		brokenBefore bool   // a file sits where the runs directory belongs
+		step         string // body of a step that runs halfway
+		packagesExit int
+		wantStatus   string
+		wantLogged   bool
+		wantUnsaved  bool
+	}{
+		{name: "saved", step: "exit 0", wantStatus: "completed"},
+		{name: "never writable", brokenBefore: true, step: "exit 0", wantStatus: "completed", wantLogged: true, wantUnsaved: true},
+		{name: "breaks halfway", step: `mv "$RUNS" "$RUNS.old" && : > "$RUNS"`, wantStatus: "completed", wantLogged: true, wantUnsaved: true},
+		{name: "recovers halfway", brokenBefore: true, step: `mv "$RUNS" "$RUNS.old"`, wantStatus: "completed", wantLogged: true},
+		{name: "failed update", brokenBefore: true, step: "exit 0", packagesExit: 1, wantStatus: "failed", wantLogged: true, wantUnsaved: true},
+	} {
+		for _, jsonOut := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/json=%v", tc.name, jsonOut), func(t *testing.T) {
+				f := newFakeFixture(t, "pacman", false)
+				f.stubs.PassThrough("mv")
+				stateDir := filepath.Join(f.homeDir, ".local", "state", "tend")
+				runs := filepath.Join(stateDir, "runs")
+				if tc.brokenBefore {
+					if err := os.MkdirAll(stateDir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(runs, nil, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				f.writeConfig("[[step]]\nname = \"halfway\"\nrun = [\"halfway\"]\n")
+				f.stubs.Write("halfway", fmt.Sprintf("RUNS=%q\n%s", runs, tc.step))
+				f.stubs.WriteLogged("sudo", fmt.Sprintf(`case "$*" in *probe) echo ok ;; *) exit %d ;; esac`, tc.packagesExit))
+
+				args := []string{"run", "--non-interactive", "--run-id", "saved-run"}
+				if jsonOut {
+					args = append(args, "--json")
+				}
+				code, stdout, stderr := f.run(args...)
+
+				wantCode := exitOK
+				if tc.wantStatus != "completed" {
+					wantCode = exitFail
+				}
+				if code != wantCode {
+					t.Errorf("exit = %d, want %d", code, wantCode)
+				}
+				if got := strings.Count(stderr, progressMsg); got > 1 || (got == 1) != tc.wantLogged {
+					t.Errorf("progress warnings = %d, want logged %v:\n%s", got, tc.wantLogged, stderr)
+				}
+				if n := strings.Count(f.calls(), "-op pacman-upgrade"); n != 1 {
+					t.Errorf("package transaction ran %d times, want 1", n)
+				}
+
+				if jsonOut {
+					var rep report.RunReport
+					if err := json.Unmarshal([]byte(stdout), &rep); err != nil {
+						t.Fatalf("stdout is not valid JSON: %v\n%s", err, stdout)
+					}
+					if rep.Status != tc.wantStatus {
+						t.Errorf("status = %q, want %q", rep.Status, tc.wantStatus)
+					}
+					if strings.Contains(stdout, `"run_state_error"`) != tc.wantUnsaved ||
+						tc.wantUnsaved && !strings.Contains(rep.RunStateError, runs+": not a directory") {
+						t.Errorf("run_state_error = %q, want unsaved %v", rep.RunStateError, tc.wantUnsaved)
+					}
+				} else if !strings.Contains(stdout, "summary ("+tc.wantStatus) || strings.Contains(stdout, summaryMsg) != tc.wantUnsaved {
+					t.Errorf("want status %q and unsaved %v in summary:\n%s", tc.wantStatus, tc.wantUnsaved, stdout)
+				}
+
+				saved, err := report.ReadRunState(stateDir, "saved-run", false)
+				if tc.wantUnsaved {
+					if saved != nil {
+						t.Errorf("unexpected saved report: %+v", saved)
+					}
+				} else if err != nil || saved == nil || saved.Status != tc.wantStatus || saved.FinishedAt == nil || saved.RunStateError != "" {
+					t.Errorf("saved report = %+v, err = %v", saved, err)
+				}
+			})
+		}
+	}
+}

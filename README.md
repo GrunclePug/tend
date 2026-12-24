@@ -102,6 +102,12 @@ restart = ["systemctl", "--user", "restart", "myapp.service"]
 
 Steps and service commands run as the invoking user — `tend` refuses to execute config-driven subcommands as root (`EUID 0`), and `config.toml` rejects direct privilege escalators (`sudo`, `doas`, `pkexec`, `su`, `run0`) in `argv[0]` as a sanity lint. Missing executables in optional `[[step]]` entries skip cleanly so one `config.toml` can be shared across machines (a missing executable in a `required = true` step fails the run). Leading `~/` is expanded in `dotfiles` and command executable paths (`argv[0]`).
 
+## Saved run reports
+
+Each run saves its report as `runs/<run_id>.json` in the state directory, updates it between stages and writes it a last time at the end. The newest 20 are kept, and `tend check --json` returns the last one as `run_state`. A run refused before it starts, because of a configuration error or because another run holds the lock, saves nothing.
+
+A report that cannot be saved never stops an update or changes its status or exit code. If the final report was not saved, `--json` output has a `run_state_error` field with the reason, and other runs show a warning in the summary. The field is absent when the report was saved. The first failed save before that is logged to stderr.
+
 ## Post-update review
 
 A run can finish with `completed` and still show `needs_review` under `post-checks`. These checks report what they found on disk, including files left by earlier updates.
