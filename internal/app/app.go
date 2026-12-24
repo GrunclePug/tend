@@ -129,6 +129,7 @@ commands:
   advise-aur   request AI second opinion for <pkgbase> <commit> (requires aur = "aurlock")
   approve-aur  approve (and optionally install + push) <pkgbase> <commit>
   dot-fetch    compare the dotfiles checkout with its upstream (--json)
+  gate         forced command of an SSH key that may only keep this machine updated
   restart      restart a configured [[service]] by name (refused inside its cgroup)
   update       checksum-verified self-update of standalone /usr/local/bin/tend
   version      print tend version

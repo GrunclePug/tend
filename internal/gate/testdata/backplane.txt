@@ -1,0 +1,45 @@
+true
+/usr/bin/arcus status -json
+/usr/bin/arcus status -json -probe-sudo
+/usr/bin/arcus apply -n -json
+/usr/bin/arcus apply -non-interactive -plan-hash '1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b'
+/usr/bin/arcus on -n -json -- 'some-module'
+/usr/bin/arcus on -non-interactive -plan-hash '1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b' -- 'some-module'
+/usr/bin/arcus off -n -json -- 'some_module'
+/usr/bin/arcus off -non-interactive -plan-hash '1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b' -- 'some_module'
+/usr/bin/arcus rollback -n -json -- '0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a'
+/usr/bin/arcus rollback -non-interactive -plan-hash '1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b' -- '0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a'
+/usr/local/bin/arcus status -json
+/usr/local/bin/arcus status -json -probe-sudo
+/usr/local/bin/arcus apply -n -json
+/usr/local/bin/arcus apply -non-interactive -plan-hash '1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b'
+/usr/local/bin/arcus on -n -json -- 'some-module'
+/usr/local/bin/arcus on -non-interactive -plan-hash '1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b' -- 'some-module'
+/usr/local/bin/arcus off -n -json -- 'some_module'
+/usr/local/bin/arcus off -non-interactive -plan-hash '1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b' -- 'some_module'
+/usr/local/bin/arcus rollback -n -json -- '0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a'
+/usr/local/bin/arcus rollback -non-interactive -plan-hash '1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b' -- '0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a'
+/usr/bin/tend check --json
+/usr/bin/tend check --json --probe-sudo --run-id 'bp-20260102T030405Z-0123456789ab'
+/usr/bin/tend run --non-interactive --json --run-id 'bp-20260102T030405Z-0123456789ab' --dot-rev '0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a' --apply-safe-arcus --approve-clean
+/usr/bin/tend run --non-interactive --json --run-id 'bp-20260102T030405Z-0123456789ab' --dot-rev '0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a' --skip packages --apply-safe-arcus --approve-clean
+/usr/bin/tend run --non-interactive --json --run-id 'bp-20260102T030405Z-0123456789ab' --only packages,post-checks
+/usr/bin/tend run --non-interactive --json --run-id 'bp-20260102T030405Z-0123456789ab'
+/usr/bin/tend diff-aur --json -- 'some.pkg+git' '0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a'
+/usr/bin/tend advise-aur --json -- 'some-pkg' '0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a'
+/usr/bin/tend approve-aur --json -- 'some-pkg' '0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a'
+/usr/bin/tend approve-aur --json --network -- 'some-pkg' '0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a'
+/usr/bin/tend restart --json -- 'some-service'
+/usr/bin/tend dot-fetch --json
+/usr/local/bin/tend check --json
+/usr/local/bin/tend check --json --probe-sudo --run-id 'bp-20260102T030405Z-0123456789ab'
+/usr/local/bin/tend run --non-interactive --json --run-id 'bp-20260102T030405Z-0123456789ab' --dot-rev '0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a' --apply-safe-arcus --approve-clean
+/usr/local/bin/tend run --non-interactive --json --run-id 'bp-20260102T030405Z-0123456789ab' --dot-rev '0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a' --skip packages --apply-safe-arcus --approve-clean
+/usr/local/bin/tend run --non-interactive --json --run-id 'bp-20260102T030405Z-0123456789ab' --only packages,post-checks
+/usr/local/bin/tend run --non-interactive --json --run-id 'bp-20260102T030405Z-0123456789ab'
+/usr/local/bin/tend diff-aur --json -- 'some.pkg+git' '0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a'
+/usr/local/bin/tend advise-aur --json -- 'some-pkg' '0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a'
+/usr/local/bin/tend approve-aur --json -- 'some-pkg' '0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a'
+/usr/local/bin/tend approve-aur --json --network -- 'some-pkg' '0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a'
+/usr/local/bin/tend restart --json -- 'some-service'
+/usr/local/bin/tend dot-fetch --json

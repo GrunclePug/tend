@@ -12,6 +12,7 @@ import (
 
 	"github.com/grunclepug/tend/internal/app"
 	"github.com/grunclepug/tend/internal/execsys"
+	"github.com/grunclepug/tend/internal/gate"
 )
 
 var Version = "dev"
@@ -40,6 +41,10 @@ func run() int {
 			fmt.Fprintln(os.Stderr, "tend: refusing to run as root (only 'tend exec-system' runs via sudo)")
 			return 1
 		}
+	}
+
+	if len(os.Args) > 1 && os.Args[1] == "gate" {
+		return gate.Run(os.Args[2:], os.Stderr)
 	}
 
 	// Handle SIGINT/SIGTERM/SIGHUP/SIGPIPE via signal.Notify (never

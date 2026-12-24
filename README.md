@@ -14,6 +14,7 @@ A configurable multi-distro system update workflow manager for Arch Linux, Debia
 * **Watched service restarts**: configure `[[service]]` entries with custom drift-check commands and exact `/proc/self/cgroup` self-restart refusal, prompted interactively at the end of a run or invoked explicitly via `tend restart <name>`.
 * **Optional dotfiles, `arcus`, and AUR integration**: fast-forward dotfiles sync with deterministic 6-column `aurlock` approval merging (derived automatically from `~/.config/aurlock/approved`), `arcus apply` / `--plan-hash` support, and `aurlock` (unattended or interactive) plus `yay`/`paru` (interactive only).
 * **Scoped root boundary**: `tend exec-system` runs ahead of config loading, scrubs its environment, parses strict positional arguments, and only executes fixed OS package operations — never user commands from `config.toml`.
+* **An SSH key that can only update**: with `tend gate` as its forced command, a key can start the checks and updates of a tool such as [`backplane`](https://github.com/grunclepug/backplane) and nothing else.
 * **Disconnect-safe unattended runs**: absorbs `SIGHUP`/`SIGPIPE` in `--non-interactive`/`--json` mode, isolates transactions from SSH drops, and persists atomic run state under `~/.local/state/tend/runs/`.
 * **Waits for a busy `apt`**: unattended runs on Debian and Ubuntu wait up to two minutes while another process, such as `apt-daily.timer`, refreshes the package lists.
 * **Single static binary**: pure Go (`CGO_ENABLED=0`) with TOML configuration and shared OS helpers from `github.com/grunclepug/rig`.
@@ -142,6 +143,27 @@ Comparisons are read-only and may show sensitive values. Tend only offers them w
 ```
 
 `tend update` self-update is never authorized in `NOPASSWD`. Remove any stale second copy if migrating between `/usr/local/bin/tend` and `/usr/bin/tend`.
+
+## Limiting an SSH Key
+
+A key that a server uses to keep this machine updated doesn't need a shell. Make `tend gate` its forced command in `~/.ssh/authorized_keys`:
+
+```
+restrict,command="/usr/bin/tend gate" ssh-ed25519 AAAA... backplane
+```
+
+`sshd` then starts the gate, whatever the client asks for. The gate lets through what `backplane` sends, checks every flag and operand, and starts the program itself, without a shell:
+
+| Program | Commands |
+|---------|----------|
+| `tend` | `check`, `dot-fetch`, `diff-aur`, `run`, `approve-aur`, `advise-aur`, `restart` |
+| `arcus` in `/usr/bin` or `/usr/local/bin` | `status`, and `apply`, `on`, `off` and `rollback` as a preview or with the hash of a plan |
+
+All of them only in their unattended form with JSON output or a plan hash. Everything else ends with exit status 126: a shell, `scp` and `sftp`, port forwarding, `sudo`, `tend update` and any other flag. Refused commands and those that change something are in the system log under `tend-gate`.
+
+* `tend gate --read-only` leaves only the commands that change nothing.
+* The key can still do what an update does: upgrade packages, pull the dotfiles that are on their upstream, approve AUR commits and switch `arcus` modules. The gate can't tell whether a person asked for it.
+* Keep another key or a console login, because this one can't repair anything.
 
 ## Development
 
