@@ -2,6 +2,8 @@ package execsys
 
 import (
 	"bytes"
+	"errors"
+	"io"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -10,6 +12,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 func TestParseArgsStrict(t *testing.T) {
@@ -87,7 +91,7 @@ func fakeDeps(t *testing.T, home string) (Deps, *[][]string, *[]string) {
 		},
 		IsProxmox:    func() bool { return false },
 		StageBaseDir: t.TempDir(),
-		RunCmd: func(name string, args []string, extraEnv []string) error {
+		RunCmd: func(name string, args []string, extraEnv []string, stderr io.Writer) error {
 			calls = append(calls, append([]string{name}, args...))
 			envs = append(envs, extraEnv...)
 			return nil
@@ -180,6 +184,69 @@ func TestRunOpsValidationAndCommands(t *testing.T) {
 	}
 }
 
+func TestAptUpgradeWaitsForBusyLists(t *testing.T) {
+	const (
+		locked = "E: Could not get lock /var/lib/apt/lists/lock. It is held by process 122 (apt-get)\nE: Unable to lock directory /var/lib/apt/lists/\n"
+		broken = "E: Failed to fetch http://127.0.0.1/dists/nope/InRelease  Unable to connect\n"
+	)
+	for _, tt := range []struct {
+		name       string
+		updates    []string // stderr of each apt-get update; empty succeeds, the last one repeats
+		wantCalls  int      // apt-get update attempts
+		wantWait   time.Duration
+		wantStderr string
+		wantErr    bool
+	}{
+		{name: "free", updates: []string{""}, wantCalls: 1},
+		{name: "busy then free", updates: []string{locked, locked, ""}, wantCalls: 3, wantWait: 10 * time.Second, wantStderr: AptBusyNotice},
+		{name: "always busy", updates: []string{locked}, wantCalls: 25, wantWait: 2 * time.Minute, wantStderr: AptBusyNotice + locked, wantErr: true},
+		{name: "broken source", updates: []string{broken}, wantCalls: 1, wantStderr: broken, wantErr: true},
+		{name: "busy then broken source", updates: []string{locked, broken}, wantCalls: 2, wantWait: 5 * time.Second, wantStderr: AptBusyNotice + broken, wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			d, _, _ := fakeDeps(t, t.TempDir())
+			var stderr bytes.Buffer
+			d.Stderr = &stderr
+			updates, upgrades := 0, 0
+			d.RunCmd = func(name string, args []string, extraEnv []string, stderr io.Writer) error {
+				if args[0] == "upgrade" {
+					upgrades++
+					return nil
+				}
+				msg := tt.updates[min(updates, len(tt.updates)-1)]
+				updates++
+				if msg == "" {
+					return nil
+				}
+				_, _ = io.WriteString(stderr, msg)
+				return errors.New("exit status 100")
+			}
+
+			// The bubble's fake clock makes the pauses instant.
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				err := RunWithDeps([]string{"-proto", "1", "-op", "apt-upgrade"}, d)
+				if (err != nil) != tt.wantErr {
+					t.Errorf("err = %v, want error %v", err, tt.wantErr)
+				}
+				if waited := time.Since(start); waited != tt.wantWait {
+					t.Errorf("waited %v, want %v", waited, tt.wantWait)
+				}
+			})
+			wantUpgrades := 1
+			if tt.wantErr {
+				wantUpgrades = 0
+			}
+			if updates != tt.wantCalls || upgrades != wantUpgrades {
+				t.Errorf("updates = %d, upgrades = %d, want %d and %d", updates, upgrades, tt.wantCalls, wantUpgrades)
+			}
+			if stderr.String() != tt.wantStderr {
+				t.Errorf("stderr = %q, want %q", stderr.String(), tt.wantStderr)
+			}
+		})
+	}
+}
+
 func TestRunPacmanInstallAURSecurity(t *testing.T) {
 	home := t.TempDir()
 	pkgDir := filepath.Join(home, ".cache", "aurlock", "pkg", "hello")
@@ -193,7 +260,7 @@ func TestRunPacmanInstallAURSecurity(t *testing.T) {
 
 	d, calls, _ := fakeDeps(t, home)
 	var stagedSeen string
-	d.RunCmd = func(name string, args []string, extraEnv []string) error {
+	d.RunCmd = func(name string, args []string, extraEnv []string, stderr io.Writer) error {
 		*calls = append(*calls, append([]string{name}, args...))
 		stagedSeen = args[len(args)-1]
 		data, err := os.ReadFile(stagedSeen)

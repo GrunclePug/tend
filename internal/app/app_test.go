@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/grunclepug/rig/flock"
 	"github.com/grunclepug/rig/teststub"
 
+	"github.com/grunclepug/tend/internal/execsys"
 	"github.com/grunclepug/tend/internal/report"
 )
 
@@ -475,6 +477,32 @@ func TestYaySkippedInNonInteractiveMode(t *testing.T) {
 	}
 	if strings.Contains(f.calls(), "yay") {
 		t.Fatalf("yay must never execute unattended:\n%s", f.calls())
+	}
+}
+
+func TestAptFailureSummarySkipsBusyNotice(t *testing.T) {
+	f := newFakeFixture(t, "apt", false)
+	f.stubs.Write("sudo", `for a in "$@"; do
+  if [ "$a" = "probe" ]; then echo "ok"; exit 0; fi
+done
+echo "`+strings.TrimSpace(execsys.AptBusyNotice)+`" >&2
+echo "E: Failed to fetch http://127.0.0.1/InRelease" >&2
+exit 1`)
+
+	code, stdout, stderr := f.run("run", "--non-interactive", "--json")
+	if code == 0 {
+		t.Fatalf("expected a failed run: %s", stdout)
+	}
+	var rep report.RunReport
+	if err := json.Unmarshal([]byte(stdout), &rep); err != nil {
+		t.Fatal(err)
+	}
+	i := slices.IndexFunc(rep.Stages, func(s report.StageResult) bool { return s.Stage == "packages" })
+	if i < 0 || rep.Stages[i].Outcome != report.OutcomeFailed || rep.Stages[i].Summary != "E: Failed to fetch http://127.0.0.1/InRelease" {
+		t.Fatalf("unexpected packages stage in %+v", rep.Stages)
+	}
+	if !strings.Contains(stderr, execsys.AptBusyNotice) {
+		t.Fatalf("busy notice not shown while waiting: %q", stderr)
 	}
 }
 

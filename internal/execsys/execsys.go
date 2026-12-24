@@ -3,6 +3,7 @@
 package execsys
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -14,11 +15,21 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	rigexecsys "github.com/grunclepug/rig/execsys"
 )
 
 const ProtocolVersion = "1"
+
+// How long to wait for another apt process to release the package lists.
+const (
+	aptBusyWait  = 2 * time.Minute
+	aptBusyPause = 5 * time.Second
+)
+
+// AptBusyNotice is written to stderr once when apt-upgrade starts to wait.
+const AptBusyNotice = "tend: apt is busy, waiting for it to finish\n"
 
 var (
 	pkgNameRe    = regexp.MustCompile(`^[a-z0-9@_+][a-z0-9@._+-]*$`)
@@ -33,7 +44,7 @@ type Deps struct {
 	LookupUID    func(uid string) (*user.User, error)
 	IsProxmox    func() bool
 	StageBaseDir string // defaults to /var/tmp
-	RunCmd       func(name string, args []string, extraEnv []string) error
+	RunCmd       func(name string, args []string, extraEnv []string, stderr io.Writer) error
 	Stdout       io.Writer
 	Stderr       io.Writer
 }
@@ -45,7 +56,7 @@ func defaultDeps(stdout, stderr io.Writer) Deps {
 		LookupUID:    user.LookupId,
 		IsProxmox:    detectProxmoxRoot,
 		StageBaseDir: "/var/tmp",
-		RunCmd: func(name string, args []string, extraEnv []string) error {
+		RunCmd: func(name string, args []string, extraEnv []string, stderr io.Writer) error {
 			bin := name
 			switch name {
 			case "pacman":
@@ -58,7 +69,12 @@ func defaultDeps(stdout, stderr io.Writer) Deps {
 			cmd.Stdin = nil
 			cmd.Stdout = stdout
 			cmd.Stderr = stderr
-			return cmd.Run()
+			// Don't hang on a hook's leftover process that keeps a captured stderr open.
+			cmd.WaitDelay = 5 * time.Second
+			if err := cmd.Run(); !errors.Is(err, exec.ErrWaitDelay) {
+				return err
+			}
+			return nil
 		},
 		Stdout: stdout,
 		Stderr: stderr,
@@ -112,7 +128,7 @@ func RunWithDeps(args []string, d Deps) error {
 		return nil
 
 	case "pacman-upgrade":
-		return d.RunCmd("pacman", []string{"-Syu", "--noconfirm"}, nil)
+		return d.RunCmd("pacman", []string{"-Syu", "--noconfirm"}, nil, d.Stderr)
 
 	case "apt-upgrade":
 		if d.IsProxmox != nil && d.IsProxmox() {
@@ -123,7 +139,7 @@ func RunWithDeps(args []string, d Deps) error {
 			"UCF_FORCE_CONFFOLD=1",
 			"NEEDRESTART_MODE=l",
 		}
-		if err := d.RunCmd("apt-get", []string{"update", "--error-on=any"}, aptEnv); err != nil {
+		if err := aptUpdate(d, aptEnv); err != nil {
 			return fmt.Errorf("apt-get update: %w", err)
 		}
 		upgradeArgs := []string{
@@ -134,7 +150,7 @@ func RunWithDeps(args []string, d Deps) error {
 			"-o", "Dpkg::Options::=--force-confold",
 			"-o", "DPkg::Lock::Timeout=120",
 		}
-		if err := d.RunCmd("apt-get", upgradeArgs, aptEnv); err != nil {
+		if err := d.RunCmd("apt-get", upgradeArgs, aptEnv, d.Stderr); err != nil {
 			return fmt.Errorf("apt-get upgrade: %w", err)
 		}
 		return nil
@@ -150,7 +166,7 @@ func RunWithDeps(args []string, d Deps) error {
 			}
 		}
 		cmdArgs := append([]string{"-S", "--needed", "--asdeps", "--noconfirm", "--"}, parsed.Operands...)
-		return d.RunCmd("pacman", cmdArgs, nil)
+		return d.RunCmd("pacman", cmdArgs, nil, d.Stderr)
 
 	case "pacman-remove":
 		for _, pkg := range parsed.Operands {
@@ -159,7 +175,7 @@ func RunWithDeps(args []string, d Deps) error {
 			}
 		}
 		cmdArgs := append([]string{"-Rns", "--noconfirm", "--"}, parsed.Operands...)
-		return d.RunCmd("pacman", cmdArgs, nil)
+		return d.RunCmd("pacman", cmdArgs, nil, d.Stderr)
 
 	case "pacman-install-aur":
 		if len(parsed.Operands) == 1 && parsed.Operands[0] == ".probe" {
@@ -170,6 +186,27 @@ func RunWithDeps(args []string, d Deps) error {
 
 	default:
 		return fmt.Errorf("exec-system: unknown op %q", parsed.Op)
+	}
+}
+
+// aptUpdate refreshes the package lists. While another process holds their
+// lock, apt-get update fails at once (it ignores DPkg::Lock::Timeout), so try
+// again until aptBusyWait is over. Only the last attempt's errors are printed.
+func aptUpdate(d Deps, env []string) error {
+	start := time.Now()
+	for attempt := 1; ; attempt++ {
+		var stderr bytes.Buffer
+		err := d.RunCmd("apt-get", []string{"update", "--error-on=any"}, env, &stderr)
+		// main scrubs the environment, so apt's messages are always in English.
+		busy := err != nil && bytes.Contains(stderr.Bytes(), []byte("Could not get lock "))
+		if !busy || time.Since(start) >= aptBusyWait {
+			_, _ = d.Stderr.Write(stderr.Bytes())
+			return err
+		}
+		if attempt == 1 {
+			fmt.Fprint(d.Stderr, AptBusyNotice)
+		}
+		time.Sleep(aptBusyPause)
 	}
 }
 
@@ -250,7 +287,7 @@ func runPacmanInstallAUR(rels []string, sudoHome string, sudoUID uint32, d Deps)
 	}
 
 	cmdArgs := append([]string{"-U", "--noconfirm", "--"}, staged...)
-	return d.RunCmd("pacman", cmdArgs, nil)
+	return d.RunCmd("pacman", cmdArgs, nil, d.Stderr)
 }
 
 func detectProxmoxRoot() bool {

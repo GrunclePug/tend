@@ -21,6 +21,7 @@ import (
 
 	"github.com/grunclepug/tend/internal/config"
 	"github.com/grunclepug/tend/internal/dotgit"
+	"github.com/grunclepug/tend/internal/execsys"
 	"github.com/grunclepug/tend/internal/osbackend"
 	"github.com/grunclepug/tend/internal/report"
 )
@@ -812,7 +813,7 @@ func (r *runner) runPackagesStage(ctx context.Context, opts runOpts, backend str
 			return report.StageResult{
 				Stage:      "packages",
 				Outcome:    outcome,
-				Summary:    report.SanitizeSummary(firstErrLine(stderr, err), 240),
+				Summary:    report.SanitizeSummary(firstErrLine(strings.Replace(stderr, execsys.AptBusyNotice, "", 1), err), 240),
 				DurationMS: r.env.Now().Sub(start).Milliseconds(),
 			}
 		}
