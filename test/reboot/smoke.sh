@@ -52,11 +52,15 @@ EOF
   podman exec -d "$box" systemd-inhibit --what=shutdown --who=updater --why=writing sleep 3
   sleep 1
   expect "$1, inhibited" '"name": "updater"' "$(reboot)"
+  podman exec -d "$box" bash -c 'exec -a tend sleep 3' # an update of another account
+  sleep 1
+  expect "$1, somebody else's update" '"reason": "another account runs it"' "$(reboot)"
   sleep 3
 
   before=$SECONDS
   out=$(reboot)
   expect "$1, free" '"status": "restarting"' "$out"
+  expect "$1, an update at the last moment" 'about to go down' "$(podman exec -u tester "$box" /usr/local/bin/tend --non-interactive --json 2>&1 || true)"
   timeout 60 podman wait "$box" >/dev/null || { echo "ERROR: $1 never went down" >&2; exit 1; }
   ((SECONDS - before >= 4)) || { echo "ERROR: $1 went down too early" >&2; exit 1; }
   echo "OK: $1 went down $((SECONDS - before)) seconds after it was asked"

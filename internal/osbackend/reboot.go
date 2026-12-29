@@ -43,7 +43,9 @@ func RebootDue(ctx context.Context, backend string) (bool, string) {
 func SystemBusy(ctx context.Context, backend string) []report.Busy {
 	var busy []report.Busy
 	if backend == BackendPacman {
-		if _, err := os.Lstat(filepath.Join(resolvePacmanDBDir(ctx), "db.lck")); !errors.Is(err, fs.ErrNotExist) {
+		if dir, err := pacmanDBDir(ctx); err != nil {
+			busy = append(busy, report.Busy{Name: "pacman", Reason: "can't tell where its database is: " + report.SanitizeSummary(err.Error(), 200)})
+		} else if _, err := os.Lstat(filepath.Join(dir, "db.lck")); !errors.Is(err, fs.ErrNotExist) {
 			busy = append(busy, report.Busy{Name: "pacman", Reason: "its database is locked"})
 		}
 	}
@@ -106,20 +108,41 @@ func shutdownInhibitors(ctx context.Context) ([]report.Busy, error) {
 	var answer struct {
 		Data [][][]any // one list of what, who, why, mode, uid and pid
 	}
-	if err := json.Unmarshal([]byte(out), &answer); err != nil || len(answer.Data) != 1 {
-		return nil, fmt.Errorf("unexpected answer from busctl: %.100q", out)
+	unexpected := fmt.Errorf("unexpected answer from busctl: %.100q", out)
+	if err := json.Unmarshal([]byte(out), &answer); err != nil || len(answer.Data) != 1 || answer.Data[0] == nil {
+		return nil, unexpected
 	}
 	var busy []report.Busy
 	for _, row := range answer.Data[0] {
 		if len(row) < 4 {
-			return nil, fmt.Errorf("unexpected answer from busctl: %.100q", out)
+			return nil, unexpected
 		}
-		if slices.Contains(strings.Split(fmt.Sprint(row[0]), ":"), "shutdown") && row[3] != "delay" {
-			busy = append(busy, report.Busy{
-				Name:   report.SanitizeSummary(fmt.Sprint(row[1]), 60),
-				Reason: report.SanitizeSummary(fmt.Sprint(row[2]), 200),
-			})
+		var text [4]string
+		for i := range text {
+			var ok bool
+			if text[i], ok = row[i].(string); !ok {
+				return nil, unexpected
+			}
+		}
+		if slices.Contains(strings.Split(text[0], ":"), "shutdown") && text[3] != "delay" {
+			busy = append(busy, report.Busy{Name: report.SanitizeSummary(text[1], 60), Reason: report.SanitizeSummary(text[2], 200)})
 		}
 	}
 	return busy, nil
+}
+
+// ShutdownSoon reports whether the machine goes down within a minute, from the file where systemd keeps
+// a planned shutdown.
+func ShutdownSoon(path string, now time.Time) bool {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	for line := range strings.Lines(string(data)) {
+		if at, ok := strings.CutPrefix(strings.TrimSpace(line), "USEC="); ok {
+			usec, err := strconv.ParseInt(at, 10, 64)
+			return err == nil && time.UnixMicro(usec).Before(now.Add(time.Minute))
+		}
+	}
+	return false
 }

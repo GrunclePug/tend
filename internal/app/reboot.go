@@ -68,7 +68,7 @@ func (r *runner) rebootCmd(ctx context.Context, args []string) int {
 		return r.emitRunError(jsonOut, err)
 	}
 	lk, err := r.acquireTendLock()
-	if errors.Is(err, errRunning) {
+	if errors.Is(err, errRunning) || errors.Is(err, errGoingDown) {
 		return answer("busy", reason, report.Busy{Name: "tend", Reason: err.Error()})
 	}
 	if err != nil {
@@ -79,13 +79,16 @@ func (r *runner) rebootCmd(ctx context.Context, args []string) int {
 		runtime.KeepAlive(lk)
 	}()
 
-	var busy []report.Busy
+	// The machine's own checks can take a minute, so what they can't know about is looked up after them.
+	busy := r.busyChecks(ctx, cfg.Busy)
 	if flock.IsHeld(r.arcusLockPath()) {
 		busy = append(busy, report.Busy{Name: "arcus", Reason: "already running (lock held)"})
 	}
-	busy = append(busy, osbackend.OtherAccountsBusy(cmp.Or(r.env.ProcDir, "/proc"), os.Getuid())...)
+	busy = append(busy, osbackend.OtherAccountsBusy(r.systemPath("proc"), os.Getuid())...)
 	busy = append(busy, osbackend.SystemBusy(ctx, backend)...)
-	busy = append(busy, r.busyChecks(ctx, cfg.Busy)...)
+	if r.stopRequested() || ctx.Err() != nil {
+		return r.emitRunError(jsonOut, errors.New("reboot: stopped before the restart"))
+	}
 	if len(busy) > 0 {
 		return answer("busy", reason, busy...)
 	}

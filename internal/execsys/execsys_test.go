@@ -222,19 +222,32 @@ func TestReboot(t *testing.T) {
 }
 
 func TestContainers(t *testing.T) {
-	for status, silent := range map[string]bool{"0": false, "1": false, "124": true, "137": true} {
+	isActive := []string{"systemctl", "is-active", "--quiet", "docker.service"}
+	for ending, silent := range map[string]bool{"exit 0": false, "exit 1": false, "exit 124": true, "exit 137": true, "kill -KILL $$": true} {
 		d, calls, _ := fakeDeps(t, t.TempDir())
 		d.RunCmd = func(name string, args []string, _ []string, _ io.Writer) error {
 			*calls = append(*calls, append([]string{name}, args...))
-			return exec.Command("sh", "-c", "exit "+status).Run()
+			if name == "systemctl" {
+				return nil
+			}
+			return exec.Command("sh", "-c", ending).Run()
 		}
 		err := RunWithDeps([]string{"-proto", "1", "-op", "containers"}, d)
-		if (err != nil) != (status != "0") || (err != nil && err.Error() == DockerSilent) != silent {
-			t.Errorf("exit status %s: err = %v", status, err)
+		if (err != nil) != (ending != "exit 0") || (err != nil && err.Error() == DockerSilent) != silent {
+			t.Errorf("%s: err = %v", ending, err)
 		}
-		if want := [][]string{{"timeout", "-k", "5", "15", "/usr/bin/docker", "ps", "--all", "--format", dockerFormat}}; !reflect.DeepEqual(*calls, want) {
+		if want := [][]string{isActive, {"timeout", "-k", "5", "15", "/usr/bin/docker", "ps", "--all", "--format", dockerFormat}}; !reflect.DeepEqual(*calls, want) {
 			t.Errorf("calls = %v, want %v", *calls, want)
 		}
+	}
+
+	d, calls, _ := fakeDeps(t, t.TempDir())
+	d.RunCmd = func(name string, args []string, _ []string, _ io.Writer) error {
+		*calls = append(*calls, append([]string{name}, args...))
+		return errors.New("exit status 3")
+	}
+	if err := RunWithDeps([]string{"-proto", "1", "-op", "containers"}, d); err == nil || !reflect.DeepEqual(*calls, [][]string{isActive}) {
+		t.Errorf("Docker is asked although it isn't running: err = %v, calls = %v", err, *calls)
 	}
 }
 

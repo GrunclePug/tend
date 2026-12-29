@@ -64,21 +64,25 @@ func defaultRebuildEnv(ctx context.Context) rebuildEnv {
 }
 
 func resolvePacmanDBDir(ctx context.Context) string {
-	const fallback = "/var/lib/pacman"
-	if _, err := exec.LookPath("pacman-conf"); err != nil {
-		return fallback
+	dir, err := pacmanDBDir(ctx)
+	if err != nil {
+		return "/var/lib/pacman"
 	}
+	return dir
+}
+
+func pacmanDBDir(ctx context.Context) (string, error) {
 	pCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	out, _, err := runBoundedOutput(pCtx, "pacman-conf", []string{"DBPath"}, []string{"LC_ALL=C"}, nil)
 	if err != nil {
-		return fallback
+		return "", fmt.Errorf("pacman-conf: %w", err)
 	}
 	dir := strings.TrimSpace(out)
 	if dir == "" {
-		return fallback
+		return "", errors.New("pacman-conf: empty answer")
 	}
-	return filepath.Clean(dir)
+	return filepath.Clean(dir), nil
 }
 
 func isLiveRebuildSkipped(opts AdvisoryOpts) bool {

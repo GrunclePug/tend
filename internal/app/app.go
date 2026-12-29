@@ -46,7 +46,7 @@ type Env struct {
 	TendBin           string // test override; production resolves os.Executable against /usr/bin/tend and /usr/local/bin/tend
 	DualBinaryWarning string // test override for dual-binary advisory
 	RebootFile        string // tests use a file of their own instead of config.RebootPath
-	ProcDir           string // tests use a directory of their own instead of /proc
+	Root              string // tests have a /proc and a /run of their own below it
 	StopAfterStage    <-chan struct{}
 	Now               func() time.Time
 	Hostname          func() (string, error)

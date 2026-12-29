@@ -129,7 +129,7 @@ tend reboot -n
 
 The file has to belong to root, and nobody else may be able to write to it. Don't share it between machines, and don't let a dotfiles tool install it.
 
-A check that ends with exit status 0 says that the machine may restart. Any other status, a timeout and a check that can't be started all count as busy, and the first line it prints is the reason. Checks run as the user who starts `tend`, never as root, and all at the same time. A machine is always busy during a `tend` run, while `arcus` or `pacman` is working, while another account has `tend` or `arcus` open, and while a program blocks the shutdown, as `apt` does (`systemd-inhibit --list` shows them).
+A check that ends with exit status 0 says that the machine may restart. Any other status, a timeout and a check that can't be started all count as busy, and the first line it prints is the reason. Checks run as the user who starts `tend`, never as root, and all at the same time. A machine is always busy during a `tend` run, while `arcus` or `pacman` is working, while another account has `tend` or `arcus` open, and while a program blocks the shutdown, as `apt` does (`systemd-inhibit --list` shows them). Once a restart is on its way, `tend` starts no new run.
 
 `tend reboot --json` prints one object with a `status`:
 

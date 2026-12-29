@@ -664,15 +664,25 @@ func (r *runner) withOptionalArcusLock(arcusEnabled bool, fn func() error) error
 	return fn()
 }
 
-var errRunning = errors.New("already running (lock held)")
+var (
+	errRunning   = errors.New("already running (lock held)")
+	errGoingDown = errors.New("the machine is about to go down")
+)
 
 func (r *runner) acquireTendLock() (*flock.Lock, error) {
 	lk, err := flock.AcquireRetry(filepath.Join(r.tendStateDir(), "tend.lock"), 150*time.Millisecond)
 	if errors.Is(err, flock.ErrBusy) {
 		return nil, errRunning
 	}
+	// `tend reboot` lets go of the lock a few seconds before the machine goes down.
+	if err == nil && osbackend.ShutdownSoon(r.systemPath("run/systemd/shutdown/scheduled"), time.Now()) {
+		_ = lk.Close()
+		return nil, errGoingDown
+	}
 	return lk, err
 }
+
+func (r *runner) systemPath(path string) string { return filepath.Join("/", r.env.Root, path) }
 
 func (r *runner) runDotPullStage(ctx context.Context, opts runOpts, cfg config.Config, repo *dotgit.Repo) report.StageResult {
 	start := r.env.Now()
