@@ -133,7 +133,7 @@ func TestRebootBusy(t *testing.T) {
 			f.stubs.WriteFile("pacman/db.lck", "")
 		}, []report.Busy{{Name: "pacman", Reason: "its database is locked"}}},
 		"told systemd": {func(t *testing.T, f *fakeFixture) {
-			f.stubs.Write("busctl", `echo '{"type":"a(ssssuu)","data":[[["shutdown:sleep","apt","upgrading\nnow","block",0,1],["shutdown","session","saving","delay",0,2]]]}'`)
+			f.stubs.Write("busctl", `printf '%s\n' '{"type":"a(ssssuu)","data":[[["shutdown:sleep","apt","upgrading\nnow","block",0,1],["shutdown","session","saving","delay",0,2]]]}'`)
 		}, []report.Busy{{Name: "apt", Reason: "upgrading now"}}},
 		"systemd doesn't answer": {func(t *testing.T, f *fakeFixture) {
 			f.stubs.Write("busctl", `echo "no bus" >&2; exit 1`)
