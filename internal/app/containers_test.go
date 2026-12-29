@@ -53,7 +53,7 @@ func TestContainers(t *testing.T) {
 			if strings.Contains(calls, "docker ps") || strings.HasPrefix(calls, "docker") {
 				t.Errorf("it asks Docker itself:\n%s", calls)
 			}
-			if asked := strings.Contains(calls, "sudo -n /usr/bin/tend exec-system -proto 1 -op containers"); asked != (tt.wantStatus != "not_installed" && tt.wantStatus != "not_running") {
+			if asked := strings.Contains(calls, "sudo -n /usr/bin/tend exec-system -proto 1 -op containers"); asked != (tt.docker != "" && tt.active == "exit 0") {
 				t.Errorf("calls:\n%s", calls)
 			}
 		})
