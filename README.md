@@ -16,7 +16,7 @@ A configurable multi-distro system update workflow manager for Arch Linux, Debia
 * **Scoped root boundary**: `tend exec-system` runs ahead of config loading, scrubs its environment, parses strict positional arguments, and only executes fixed OS package operations — never user commands from `config.toml`.
 * **An SSH key that can only update**: with `tend gate` as its forced command, a key can start the checks and updates of a tool such as [`backplane`](https://github.com/grunclepug/backplane) and nothing else.
 * **Disconnect-safe unattended runs**: absorbs `SIGHUP`/`SIGPIPE` in `--non-interactive`/`--json` mode, isolates transactions from SSH drops, and persists atomic run state under `~/.local/state/tend/runs/`.
-* **Waits for a busy `apt`**: unattended runs on Debian and Ubuntu wait up to two minutes while another process, such as `apt-daily.timer`, refreshes the package lists.
+* **Waits for a busy `apt`**: unattended runs on Debian and Ubuntu wait while another process, such as `apt-daily.timer`, refreshes the package lists or downloads packages, up to two minutes for each.
 * **Single static binary**: pure Go (`CGO_ENABLED=0`) with TOML configuration and shared OS helpers from `github.com/grunclepug/rig`.
 
 ## Installation
