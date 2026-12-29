@@ -30,6 +30,8 @@ ENGINE="${ENGINE:-docker}"
   key "restrict,command=\"$tend gate\""
   run $host true
   run $host "$tend check --json --probe-sudo" | grep -q "\"sudo_ready\": true"
+  run $host "$tend containers --json" | grep -q "\"status\": \"not_installed\""
+  run $host "$tend reboot --json" | grep -q "\"status\": \"off\""
   refused $host
   refused $host id
   refused $host "/bin/sh -s"
@@ -60,5 +62,6 @@ touch /tmp/owned"
   key "restrict,command=\"$tend gate --read-only\""
   run $host "$tend check --json" | grep -q "\"schema_version\": 2"
   refused $host "$tend run --non-interactive --json --run-id r"
+  refused $host "$tend reboot --json"
   echo OK
 '

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
 	"reflect"
@@ -14,6 +15,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/grunclepug/tend/internal/config"
 )
 
 func TestParseArgsStrict(t *testing.T) {
@@ -25,6 +28,8 @@ func TestParseArgsStrict(t *testing.T) {
 		{[]string{"-proto", "1", "-op", "probe"}, "probe", nil},
 		{[]string{"-proto", "1", "-op", "pacman-upgrade"}, "pacman-upgrade", nil},
 		{[]string{"-proto", "1", "-op", "apt-upgrade"}, "apt-upgrade", nil},
+		{[]string{"-proto", "1", "-op", "containers"}, "containers", nil},
+		{[]string{"-proto", "1", "-op", "reboot"}, "reboot", nil},
 		{[]string{"-proto", "1", "-op", "pacman-deps", "--", "python>=3.12", "glibc>=1:2.39", "libfoo.so=2-64", "libFLAC.so=12-64", "libQt6Core.so"}, "pacman-deps", []string{"python>=3.12", "glibc>=1:2.39", "libfoo.so=2-64", "libFLAC.so=12-64", "libQt6Core.so"}},
 		{[]string{"-proto", "1", "-op", "pacman-remove", "--", "pkg-a", "pkg_b"}, "pacman-remove", []string{"pkg-a", "pkg_b"}},
 		{[]string{"-proto", "1", "-op", "pacman-install-aur", "--", "foo/foo-1.0-1-x86_64.pkg.tar.zst"}, "pacman-install-aur", []string{"foo/foo-1.0-1-x86_64.pkg.tar.zst"}},
@@ -46,6 +51,8 @@ func TestParseArgsStrict(t *testing.T) {
 		{"-proto", "2", "-op", "probe"},
 		{"-proto", "1", "-op", "probe", "extra"},
 		{"-proto", "1", "-op", "pacman-upgrade", "--", "foo"},
+		{"-proto", "1", "-op", "reboot", "--", "now"},
+		{"-proto", "1", "-op", "containers", "--", "web"},
 		// Repeated -op override attempt (must be rejected!).
 		{"-proto", "1", "-op", "pacman-deps", "-op", "pacman-upgrade", "--", "foo"},
 		{"-proto", "1", "-op", "pacman-deps", "foo"}, // missing --
@@ -182,6 +189,52 @@ func TestRunOpsValidationAndCommands(t *testing.T) {
 	}
 	if err := RunWithDeps([]string{"-proto", "1", "-op", "pacman-remove", "--", "foo>=1"}, d); err == nil {
 		t.Fatal("expected rejection for comparator in pacman-remove")
+	}
+}
+
+func TestReboot(t *testing.T) {
+	on, due := config.Reboot{Enabled: true}, func() (bool, string) { return true, "new kernel" }
+	for name, tt := range map[string]struct {
+		cfg     config.Reboot
+		loadErr error
+		due     func() (bool, string)
+		wantErr string
+	}{
+		"due":          {cfg: on, due: due},
+		"not due":      {cfg: on, due: func() (bool, string) { return false, "" }, wantErr: "no restart is due"},
+		"not allowed":  {due: due, wantErr: "doesn't allow restarts"},
+		"a wrong file": {loadErr: errors.New("only root can change"), due: due, wantErr: "only root can change"},
+	} {
+		d, calls, _ := fakeDeps(t, t.TempDir())
+		d.LoadReboot = func(string) (config.Reboot, error) { return tt.cfg, tt.loadErr }
+		d.RebootDue = tt.due
+		err := RunWithDeps([]string{"-proto", "1", "-op", "reboot"}, d)
+		if tt.wantErr != "" {
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) || len(*calls) != 0 {
+				t.Errorf("%s: err = %v, calls = %v", name, err, *calls)
+			}
+			continue
+		}
+		if want := [][]string{{"systemctl", "reboot", "--when=+5s"}}; err != nil || !reflect.DeepEqual(*calls, want) {
+			t.Errorf("%s: err = %v, calls = %v, want %v", name, err, *calls, want)
+		}
+	}
+}
+
+func TestContainers(t *testing.T) {
+	for status, silent := range map[string]bool{"0": false, "1": false, "124": true, "137": true} {
+		d, calls, _ := fakeDeps(t, t.TempDir())
+		d.RunCmd = func(name string, args []string, _ []string, _ io.Writer) error {
+			*calls = append(*calls, append([]string{name}, args...))
+			return exec.Command("sh", "-c", "exit "+status).Run()
+		}
+		err := RunWithDeps([]string{"-proto", "1", "-op", "containers"}, d)
+		if (err != nil) != (status != "0") || (err != nil && err.Error() == DockerSilent) != silent {
+			t.Errorf("exit status %s: err = %v", status, err)
+		}
+		if want := [][]string{{"timeout", "-k", "5", "15", "/usr/bin/docker", "ps", "--all", "--format", dockerFormat}}; !reflect.DeepEqual(*calls, want) {
+			t.Errorf("calls = %v, want %v", *calls, want)
+		}
 	}
 }
 

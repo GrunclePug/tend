@@ -69,6 +69,7 @@ func TestReadOnly(t *testing.T) {
 		arcusBin + " off -n -json -- 'm'":        true,
 		self + " check --json":                   true,
 		self + " dot-fetch --json":               true,
+		self + " containers --json":              true,
 		self + " diff-aur --json -- a " + commit: true,
 
 		arcusBin + " apply -non-interactive -plan-hash " + plan:        false,
@@ -77,6 +78,7 @@ func TestReadOnly(t *testing.T) {
 		self + " approve-aur --json -- a " + commit:                    false,
 		self + " advise-aur --json -- a " + commit:                     false,
 		self + " restart --json -- svc":                                false,
+		self + " reboot --json":                                        false,
 	} {
 		if _, _, err := parse(line, self, true); (err == nil) != allowed {
 			t.Errorf("%s: %v", line, err)
@@ -171,6 +173,13 @@ func TestRefused(t *testing.T) {
 		self + " approve-aur --json -- ../a " + commit,
 		self + " restart --json -- ../svc",
 		self + " restart --json -- --help",
+		self + " reboot",
+		self + " reboot -n --json",
+		self + " reboot --json now",
+		self + " reboot --json -- now",
+		self + " exec-system -proto 1 -op reboot",
+		self + " containers",
+		self + " containers --json -- web",
 		arcusBin + " exec-system --proto 1 --op stage -- 1 probe",
 		arcusBin + " update",
 		arcusBin + " doctor --fix",

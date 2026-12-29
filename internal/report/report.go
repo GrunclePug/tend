@@ -39,6 +39,7 @@ type Features struct {
 	Arcus    bool   `json:"arcus"`
 	AUR      string `json:"aur,omitempty"`
 	DotFetch bool   `json:"dot_fetch"` // `tend dot-fetch` works here
+	Reboot   bool   `json:"reboot"`    // `tend reboot` may restart this machine, or says what is wrong
 }
 
 type StageResult struct {
@@ -105,6 +106,12 @@ type Advisories struct {
 	RebootReason      string           `json:"reboot_reason,omitempty"`
 	ServicesPending   []ServicePending `json:"services_pending,omitempty"`
 	DualBinaryWarning string           `json:"dual_binary_warning,omitempty"`
+}
+
+// Busy is something that a restart would interrupt.
+type Busy struct {
+	Name   string `json:"name"`
+	Reason string `json:"reason"`
 }
 
 type ApprovalSync struct {

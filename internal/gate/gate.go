@@ -56,6 +56,7 @@ var (
 		{verb: "check", need: []string{"json"}, may: []string{"probe-sudo", "run-id"}},
 		{verb: "diff-aur", need: []string{"json"}, operands: ops(isPkgBase, isCommit)},
 		{verb: "dot-fetch", need: []string{"json"}},
+		{verb: "containers", need: []string{"json"}},
 		{verb: "run", need: []string{"non-interactive", "json", "run-id", "only"}, changes: true},
 		{
 			verb: "run", need: []string{"non-interactive", "json", "run-id"},
@@ -65,6 +66,8 @@ var (
 		// It changes nothing, but it starts a program that costs money and reads the network.
 		{verb: "advise-aur", need: []string{"json"}, operands: ops(isPkgBase, isCommit), changes: true},
 		{verb: "restart", need: []string{"json"}, operands: ops(config.ValidName), changes: true},
+		// This one also needs a file of root's on the machine, which the key can't write.
+		{verb: "reboot", need: []string{"json"}, changes: true},
 	}
 	// flagValues has the flags that take a value. All others stand alone.
 	flagValues = map[string]func(string) bool{

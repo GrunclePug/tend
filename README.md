@@ -13,8 +13,9 @@ A configurable multi-distro system update workflow manager for Arch Linux, Debia
 * **Configurable user updaters**: define ordered `[[step]]` entries anchored after `packages` or `aur` using explicit argv arrays (never `sh -c`), automatic skipping when a tool is not installed, optional `required` and `interactive` flags, and bounded timeouts in unattended mode.
 * **Watched service restarts**: configure `[[service]]` entries with custom drift-check commands and exact `/proc/self/cgroup` self-restart refusal, prompted interactively at the end of a run or invoked explicitly via `tend restart <name>`.
 * **Optional dotfiles, `arcus`, and AUR integration**: fast-forward dotfiles sync with deterministic 6-column `aurlock` approval merging (derived automatically from `~/.config/aurlock/approved`), `arcus apply` / `--plan-hash` support, and `aurlock` (unattended or interactive) plus `yay`/`paru` (interactive only).
-* **Scoped root boundary**: `tend exec-system` runs ahead of config loading, scrubs its environment, parses strict positional arguments, and only executes fixed OS package operations — never user commands from `config.toml`.
+* **Scoped root boundary**: `tend exec-system` runs ahead of config loading, scrubs its environment, parses strict positional arguments, and only executes fixed operations — never user commands from `config.toml`.
 * **An SSH key that can only update**: with `tend gate` as its forced command, a key can start the checks and updates of a tool such as [`backplane`](https://github.com/grunclepug/backplane) and nothing else.
+* **Restarts for machines that allow it**: `tend reboot` restarts a machine only if its own root-owned file says so, a restart is due and nothing important is running.
 * **Disconnect-safe unattended runs**: absorbs `SIGHUP`/`SIGPIPE` in `--non-interactive`/`--json` mode, isolates transactions from SSH drops, and persists atomic run state under `~/.local/state/tend/runs/`.
 * **Waits for a busy `apt`**: unattended runs on Debian and Ubuntu wait while another process, such as `apt-daily.timer`, refreshes the package lists or downloads packages, up to two minutes for each.
 * **Single static binary**: pure Go (`CGO_ENABLED=0`) with TOML configuration and shared OS helpers from `github.com/grunclepug/rig`.
@@ -68,6 +69,9 @@ tend diff-aur <pkgbase> <commit> --json     # inspect AUR diff (requires aur = "
 tend advise-aur <pkgbase> <commit> --json   # AI second opinion via aurlock
 tend approve-aur <pkgbase> <commit> --install --json
 tend dot-fetch --json                       # fetch the dotfiles upstream and compare it with the checkout
+tend containers --json                      # list the Docker containers without starting Docker
+tend reboot -n                              # say whether the machine would restart now
+tend reboot                                 # restart it if it's allowed, due and not busy
 tend update                                 # checksum-verified self-update (/usr/local/bin/tend only)
 tend version                                # print version and exit
 ```
@@ -105,6 +109,46 @@ restart = ["systemctl", "--user", "restart", "myapp.service"]
 
 Steps and service commands run as the invoking user — `tend` refuses to execute config-driven subcommands as root (`EUID 0`), and `config.toml` rejects direct privilege escalators (`sudo`, `doas`, `pkexec`, `su`, `run0`) in `argv[0]` as a sanity lint. Missing executables in optional `[[step]]` entries skip cleanly so one `config.toml` can be shared across machines (a missing executable in a `required = true` step fails the run). Leading `~/` is expanded in `dotfiles` and command executable paths (`argv[0]`).
 
+## Restarting the Machine
+
+`tend reboot` is for a tool that restarts servers at night after an update. It does nothing on a machine without its own `/etc/tend/reboot.toml`, whoever asks:
+
+```toml
+enabled = true
+
+[[busy]]                       # optional, any number
+name    = "backup"
+run     = ["/usr/local/bin/backup-idle"]
+# timeout = "10s"              # 1s..1m, default 10s
+```
+
+```sh
+sudo install -D -m 0644 reboot.toml /etc/tend/reboot.toml
+tend reboot -n
+```
+
+The file has to belong to root, and nobody else may be able to write to it. Don't share it between machines, and don't let a dotfiles tool install it.
+
+A check that ends with exit status 0 says that the machine may restart. Any other status, a timeout and a check that can't be started all count as busy, and the first line it prints is the reason. Checks run as the user who starts `tend`, never as root, and all at the same time. A machine is always busy during a `tend` run, while `arcus` or `pacman` is working, and while a program blocks the shutdown, as `apt` does (`systemd-inhibit --list` shows them).
+
+`tend reboot --json` prints one object with a `status`:
+
+| `status` | Meaning | Exit status |
+|----------|---------|-------------|
+| `restarting` | The machine goes down in about five seconds. `reason` says why it was due. | 0 |
+| `not_due` | There is no reason to restart. | 0 |
+| `busy` | `busy` lists what is running, each with a `name` and a `reason`. | 0 |
+| `off` | This machine doesn't allow it. | 0 |
+| `blocked` | Something is wrong, for example a mistake in the file or a missing `sudo` rule. `error` says what. | 1 |
+
+With `-n`, the status is `free` instead of `restarting` and nothing happens. `tend check --json` has `features.reboot` for machines that allow restarts, also when the file has a mistake, and `advisories.reboot_required` says whether one is due.
+
+A restart is due when the running kernel is gone from `/usr/lib/modules` on Arch, and when `/var/run/reboot-required` exists on Debian and Ubuntu. Debian only creates that file with a package such as `unattended-upgrades`.
+
+## Listing Containers
+
+`tend containers --json` lists all Docker containers with `name`, `image`, `state`, `status`, `ports` and the Compose `project`, as `docker ps` prints them. It never starts Docker. Its `status` is `ok`, `not_installed`, `not_running`, `not_allowed` without its `sudo` rule, `no_answer` when Docker takes longer than 15 seconds, or `blocked` with an `error`.
+
 ## Saved run reports
 
 Each run saves its report as `runs/<run_id>.json` in the state directory, updates it between stages and writes it a last time at the end. The newest 20 are kept, and `tend check --json` returns the last one as `run_state`. A run refused before it starts, because of a configuration error or because another run holds the lock, saves nothing.
@@ -137,12 +181,16 @@ Comparisons are read-only and may show sensitive values. Tend only offers them w
 <user> ALL=(root) NOPASSWD: /usr/bin/tend exec-system -proto 1 -op pacman-install-aur -- *
 <user> ALL=(root) NOPASSWD: /usr/bin/tend exec-system -proto 1 -op pacman-remove -- *
 
+# Every distribution — optional `tend containers` and `tend reboot`:
+<user> ALL=(root) NOPASSWD: /usr/bin/tend exec-system -proto 1 -op containers
+<user> ALL=(root) NOPASSWD: /usr/bin/tend exec-system -proto 1 -op reboot
+
 # Debian 13 / Ubuntu 24.04 / Ubuntu 26.04:
 <user> ALL=(root) NOPASSWD: /usr/local/bin/tend exec-system -proto 1 -op probe
 <user> ALL=(root) NOPASSWD: /usr/local/bin/tend exec-system -proto 1 -op apt-upgrade
 ```
 
-`tend update` self-update is never authorized in `NOPASSWD`. Remove any stale second copy if migrating between `/usr/local/bin/tend` and `/usr/bin/tend`.
+The rules for `containers` and `reboot` are safe to have everywhere: one reads a fixed list, and the other refuses on a machine whose `/etc/tend/reboot.toml` doesn't allow a restart, or while none is due. `tend update` self-update is never authorized in `NOPASSWD`. Remove any stale second copy if migrating between `/usr/local/bin/tend` and `/usr/bin/tend`.
 
 ## Limiting an SSH Key
 
@@ -156,13 +204,13 @@ restrict,command="/usr/bin/tend gate" ssh-ed25519 AAAA... backplane
 
 | Program | Commands |
 |---------|----------|
-| `tend` | `check`, `dot-fetch`, `diff-aur`, `run`, `approve-aur`, `advise-aur`, `restart` |
+| `tend` | `check`, `dot-fetch`, `containers`, `diff-aur`, `run`, `approve-aur`, `advise-aur`, `restart`, `reboot` |
 | `arcus` in `/usr/bin` or `/usr/local/bin` | `status`, and `apply`, `on`, `off` and `rollback` as a preview or with the hash of a plan |
 
 All of them only in their unattended form with JSON output or a plan hash. Everything else ends with exit status 126: a shell, `scp` and `sftp`, `sudo`, `tend update` and any other flag. `restrict` turns off port forwarding and terminals. Refused commands and those that change something are in the system log under `tend-gate`.
 
 * `tend gate --read-only` leaves only the commands that change nothing.
-* The key can still do what an update does: upgrade packages, pull the dotfiles that are on their upstream, approve AUR commits and switch `arcus` modules. The gate can't tell whether a person asked for it.
+* The key can still do what an update does: upgrade packages, pull the dotfiles that are on their upstream, approve AUR commits, switch `arcus` modules, and restart a machine that allows it when that's due. The gate can't tell whether a person asked for it.
 * Keep another key or a console login, because this one can't repair anything. After going back to a `tend` without the gate, it can't even sign in until you update `tend` or change the line.
 
 ## Development

@@ -664,10 +664,12 @@ func (r *runner) withOptionalArcusLock(arcusEnabled bool, fn func() error) error
 	return fn()
 }
 
+var errRunning = errors.New("already running (lock held)")
+
 func (r *runner) acquireTendLock() (*flock.Lock, error) {
 	lk, err := flock.AcquireRetry(filepath.Join(r.tendStateDir(), "tend.lock"), 150*time.Millisecond)
 	if errors.Is(err, flock.ErrBusy) {
-		return nil, errors.New("already running (lock held)")
+		return nil, errRunning
 	}
 	return lk, err
 }
@@ -1541,6 +1543,9 @@ func (r *runner) checkCmd(ctx context.Context, args []string) int {
 		rep.ConfigError = cfgErr.Error()
 		rep.Features = report.Features{}
 	}
+	// It has its own file. A mistake there counts too, so that somebody asks for a restart and reads about it.
+	reboot, err := r.loadReboot()
+	rep.Features.Reboot = reboot.Enabled || err != nil
 	// Bound overall check runtime under Backplane's 60s SSH read timeout so
 	// a single wedged check degrades to its field error rather than failing
 	// the entire JSON report.

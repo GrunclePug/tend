@@ -4,6 +4,7 @@ package execsys
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +19,9 @@ import (
 	"time"
 
 	rigexecsys "github.com/grunclepug/rig/execsys"
+
+	"github.com/grunclepug/tend/internal/config"
+	"github.com/grunclepug/tend/internal/osbackend"
 )
 
 const ProtocolVersion = "1"
@@ -30,6 +34,13 @@ const (
 
 // AptBusyNotice is written to stderr each time apt-upgrade starts to wait.
 const AptBusyNotice = "tend: apt is busy, waiting for it to finish\n"
+
+// dockerFormat makes `docker ps` print six JSON strings for each container. It names every field,
+// because {{json .}} would also measure their disks and print all labels.
+const dockerFormat = `{{.Names|json}}{{.Image|json}}{{.State|json}}{{.Status|json}}{{.Ports|json}}{{"com.docker.compose.project"|.Label|json}}`
+
+// DockerSilent is the error of containers when Docker runs but takes too long.
+const DockerSilent = "docker doesn't answer"
 
 var (
 	pkgNameRe    = regexp.MustCompile(`^[a-z0-9@_+][a-z0-9@._+-]*$`)
@@ -44,7 +55,9 @@ type Deps struct {
 	LookupUID    func(uid string) (*user.User, error)
 	IsProxmox    func() bool
 	AptFetching  func() bool // another process holds apt's download lock
-	StageBaseDir string      // defaults to /var/tmp
+	LoadReboot   func(home string) (config.Reboot, error)
+	RebootDue    func() (bool, string)
+	StageBaseDir string // defaults to /var/tmp
 	RunCmd       func(name string, args []string, extraEnv []string, stderr io.Writer) error
 	Stdout       io.Writer
 	Stderr       io.Writer
@@ -52,11 +65,18 @@ type Deps struct {
 
 func defaultDeps(stdout, stderr io.Writer) Deps {
 	return Deps{
-		GetEUID:      os.Geteuid,
-		Getenv:       os.Getenv,
-		LookupUID:    user.LookupId,
-		IsProxmox:    detectProxmoxRoot,
-		AptFetching:  aptFetching,
+		GetEUID:     os.Geteuid,
+		Getenv:      os.Getenv,
+		LookupUID:   user.LookupId,
+		IsProxmox:   detectProxmoxRoot,
+		AptFetching: aptFetching,
+		LoadReboot: func(home string) (config.Reboot, error) {
+			return config.LoadReboot(config.RebootPath, home, 0)
+		},
+		RebootDue: func() (bool, string) {
+			backend, _ := osbackend.Detect()
+			return osbackend.RebootDue(context.Background(), backend)
+		},
 		StageBaseDir: "/var/tmp",
 		RunCmd: func(name string, args []string, extraEnv []string, stderr io.Writer) error {
 			bin := name
@@ -65,6 +85,10 @@ func defaultDeps(stdout, stderr io.Writer) Deps {
 				bin = "/usr/bin/pacman"
 			case "apt-get":
 				bin = "/usr/bin/apt-get"
+			case "systemctl":
+				bin = "/usr/bin/systemctl"
+			case "timeout":
+				bin = "/usr/bin/timeout"
 			}
 			cmd := exec.Command(bin, args...)
 			cmd.Env = append(os.Environ(), extraEnv...)
@@ -90,6 +114,8 @@ var systemArgs = rigexecsys.Spec{
 		"probe":              rigexecsys.OpNoOperands,
 		"pacman-upgrade":     rigexecsys.OpNoOperands,
 		"apt-upgrade":        rigexecsys.OpNoOperands,
+		"containers":         rigexecsys.OpNoOperands,
+		"reboot":             rigexecsys.OpNoOperands,
 		"pacman-deps":        rigexecsys.OpOperands,
 		"pacman-install-aur": rigexecsys.OpOperands,
 		"pacman-remove":      rigexecsys.OpOperands,
@@ -157,6 +183,29 @@ func RunWithDeps(args []string, d Deps) error {
 			return fmt.Errorf("apt-get upgrade: %w", err)
 		}
 		return nil
+
+	case "containers":
+		// Whoever may use Docker's socket is as good as root, so this reads one fixed list.
+		err := d.RunCmd("timeout", []string{"-k", "5", "15", "/usr/bin/docker", "ps", "--all", "--format", dockerFormat}, nil, d.Stderr)
+		if exit, ok := errors.AsType[*exec.ExitError](err); ok && (exit.ExitCode() == 124 || exit.ExitCode() == 137) {
+			return errors.New(DockerSilent)
+		}
+		return err
+
+	case "reboot":
+		// The user has looked for what is running. Whether the machine may restart at all isn't up to them.
+		cfg, err := d.LoadReboot(u.HomeDir)
+		if err != nil {
+			return err
+		}
+		if !cfg.Enabled {
+			return fmt.Errorf("exec-system: %s doesn't allow restarts", config.RebootPath)
+		}
+		if due, _ := d.RebootDue(); !due {
+			return errors.New("exec-system: no restart is due")
+		}
+		// The delay lets the answer get through before the network goes down.
+		return d.RunCmd("systemctl", []string{"reboot", "--when=+5s"}, nil, d.Stderr)
 
 	case "pacman-deps":
 		if len(parsed.Operands) == 1 && parsed.Operands[0] == ".probe" {

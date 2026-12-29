@@ -31,6 +31,8 @@ type fakeFixture struct {
 	dotDir    string
 	headSHA   string
 	tendBin   string
+
+	rebootFile string
 }
 
 func newFakeFixture(t *testing.T, backend string, writeFullConfig bool) *fakeFixture {
@@ -85,6 +87,8 @@ func newFakeFixture(t *testing.T, backend string, writeFullConfig bool) *fakeFix
 		dotDir:    dotDir,
 		headSHA:   headSHA,
 		tendBin:   BinPathUsr,
+
+		rebootFile: filepath.Join(base, "no-reboot.toml"),
 	}
 
 	if writeFullConfig {
@@ -181,6 +185,7 @@ func (f *fakeFixture) run(args ...string) (int, string, string) {
 		TTY:              false,
 		Version:          "0.2.0",
 		TendBin:          f.tendBin,
+		RebootFile:       f.rebootFile,
 		Hostname:         func() (string, error) { return "testbox", nil },
 		InsideUnitCgroup: func(string) bool { return false },
 	})
@@ -203,6 +208,8 @@ func TestSubcommandHelp(t *testing.T) {
 		{cmd: "advise-aur", flag: "--json", operands: "<pkgbase> <commit>"},
 		{cmd: "approve-aur", flag: "--install", operands: "<pkgbase> <commit>"},
 		{cmd: "restart", flag: "--json", operands: "<service>"},
+		{cmd: "reboot", flag: "-n"},
+		{cmd: "containers", flag: "--json"},
 		{cmd: "update", flag: "-n"},
 	} {
 		t.Run(tt.cmd, func(t *testing.T) {

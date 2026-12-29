@@ -142,16 +142,8 @@ func Load(home, xdgConfig string) (Config, error) {
 // Parse decodes and strictly validates TOML configuration bytes.
 func Parse(data []byte, home string) (Config, error) {
 	var raw rawConfig
-	md, err := toml.Decode(string(data), &raw)
-	if err != nil {
-		return Config{}, fmt.Errorf("parse config.toml: %w", err)
-	}
-	if undecoded := md.Undecoded(); len(undecoded) > 0 {
-		keys := make([]string, 0, len(undecoded))
-		for _, k := range undecoded {
-			keys = append(keys, k.String())
-		}
-		return Config{}, fmt.Errorf("unknown config key(s): %s", strings.Join(keys, ", "))
+	if err := decode(data, &raw); err != nil {
+		return Config{}, err
 	}
 
 	cfg := Default()
@@ -205,16 +197,9 @@ func Parse(data []byte, home string) (Config, error) {
 			return Config{}, fmt.Errorf("step %q: invalid after %q (expected %q or %q)", name, after, AnchorPackages, AnchorAUR)
 		}
 
-		timeout := DefaultStepTimeout
-		if ts := strings.TrimSpace(rs.Timeout); ts != "" {
-			d, err := time.ParseDuration(ts)
-			if err != nil {
-				return Config{}, fmt.Errorf("step %q: invalid timeout %q: %w", name, ts, err)
-			}
-			if d < time.Second || d > maxStepTimeout {
-				return Config{}, fmt.Errorf("step %q: timeout %s out of bounds (1s..%s)", name, d, maxStepTimeout)
-			}
-			timeout = d
+		timeout, err := parseTimeout(rs.Timeout, DefaultStepTimeout, maxStepTimeout, fmt.Sprintf("step %q", name))
+		if err != nil {
+			return Config{}, err
 		}
 
 		cfg.Steps = append(cfg.Steps, Step{
@@ -303,6 +288,37 @@ func (c Config) ServiceByName(name string) (Service, bool) {
 // ValidName reports whether s matches tend's step/service name grammar.
 func ValidName(s string) bool {
 	return validNameRe.MatchString(s)
+}
+
+// decode reads TOML and refuses keys that raw doesn't have.
+func decode(data []byte, raw any) error {
+	md, err := toml.Decode(string(data), raw)
+	if err != nil {
+		return fmt.Errorf("parse TOML: %w", err)
+	}
+	if undecoded := md.Undecoded(); len(undecoded) > 0 {
+		keys := make([]string, 0, len(undecoded))
+		for _, k := range undecoded {
+			keys = append(keys, k.String())
+		}
+		return fmt.Errorf("unknown config key(s): %s", strings.Join(keys, ", "))
+	}
+	return nil
+}
+
+func parseTimeout(text string, normal, longest time.Duration, label string) (time.Duration, error) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return normal, nil
+	}
+	d, err := time.ParseDuration(text)
+	if err != nil {
+		return 0, fmt.Errorf("%s: invalid timeout %q: %w", label, text, err)
+	}
+	if d < time.Second || d > longest {
+		return 0, fmt.Errorf("%s: timeout %s out of bounds (1s..%s)", label, d, longest)
+	}
+	return d, nil
 }
 
 func expandPath(p, home string) (string, error) {

@@ -269,7 +269,7 @@ func CheckAdvisories(ctx context.Context, backend string, opts AdvisoryOpts) rep
 			go func() {
 				defer wg.Done()
 				pacnewFiles, pacnewPartial = scanConfigDrift(ctx, root, pacmanDriftRe)
-				rebootRequired, rebootReason = checkArchKernelReboot(ctx)
+				rebootRequired, rebootReason = RebootDue(ctx, backend)
 			}()
 			go func() {
 				defer wg.Done()
@@ -280,10 +280,7 @@ func CheckAdvisories(ctx context.Context, backend string, opts AdvisoryOpts) rep
 			go func() {
 				defer wg.Done()
 				pacnewFiles, pacnewPartial = scanConfigDrift(ctx, root, aptDriftRe)
-				if _, err := os.Stat("/var/run/reboot-required"); err == nil {
-					rebootRequired = true
-					rebootReason = "/var/run/reboot-required present"
-				}
+				rebootRequired, rebootReason = RebootDue(ctx, backend)
 			}()
 		}
 	}
@@ -448,21 +445,6 @@ func scanConfigDrift(ctx context.Context, root string, suffix *regexp.Regexp) (f
 // as .pacnew or .pacsave.1, or "" for any other path.
 func DriftSuffix(path string) string {
 	return cmp.Or(pacmanDriftRe.FindString(path), aptDriftRe.FindString(path))
-}
-
-func checkArchKernelReboot(ctx context.Context) (bool, string) {
-	out, _, err := runBoundedOutput(ctx, "uname", []string{"-r"}, nil, nil)
-	if err != nil {
-		return false, ""
-	}
-	running := strings.TrimSpace(out)
-	if running == "" {
-		return false, ""
-	}
-	if _, err := os.Stat(filepath.Join("/usr/lib/modules", running)); errors.Is(err, fs.ErrNotExist) {
-		return true, "running kernel " + running + " replaced on disk"
-	}
-	return false, ""
 }
 
 type boundedOutput struct {

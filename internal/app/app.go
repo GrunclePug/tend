@@ -45,6 +45,7 @@ type Env struct {
 	Version           string
 	TendBin           string // test override; production resolves os.Executable against /usr/bin/tend and /usr/local/bin/tend
 	DualBinaryWarning string // test override for dual-binary advisory
+	RebootFile        string // tests use a file of their own instead of config.RebootPath
 	StopAfterStage    <-chan struct{}
 	Now               func() time.Time
 	Hostname          func() (string, error)
@@ -99,8 +100,12 @@ func Run(ctx context.Context, env Env) int {
 		return r.approveAURCmd(ctx, args[1:])
 	case "dot-fetch":
 		return r.dotFetchCmd(ctx, args[1:])
+	case "containers":
+		return r.containersCmd(ctx, args[1:])
 	case "restart":
 		return r.restartCmd(ctx, args[1:])
+	case "reboot":
+		return r.rebootCmd(ctx, args[1:])
 	case "update":
 		return r.updateCmd(ctx, args[1:])
 	case "version", "-version", "--version":
@@ -129,8 +134,10 @@ commands:
   advise-aur   request AI second opinion for <pkgbase> <commit> (requires aur = "aurlock")
   approve-aur  approve (and optionally install + push) <pkgbase> <commit>
   dot-fetch    compare the dotfiles checkout with its upstream (--json)
+  containers   list the Docker containers (--json)
   gate         forced command of an SSH key that may only keep this machine updated
   restart      restart a configured [[service]] by name (refused inside its cgroup)
+  reboot       restart this machine if /etc/tend/reboot.toml allows it, it's due and nothing important runs
   update       checksum-verified self-update of standalone /usr/local/bin/tend
   version      print tend version
 `)
