@@ -198,8 +198,12 @@ func RunWithDeps(args []string, d Deps) error {
 			return errors.New("exec-system: Docker isn't running")
 		}
 		err := d.RunCmd("timeout", []string{"-k", "5", "15", "/usr/bin/docker", "ps", "--all", "--format", dockerFormat}, nil, d.Stderr)
-		if exit, ok := errors.AsType[*exec.ExitError](err); ok && slices.Contains([]int{124, 137, -1}, exit.ExitCode()) {
-			return errors.New(DockerSilent) // -1: timeout had to kill Docker, and itself with it
+		if exit, ok := errors.AsType[*exec.ExitError](err); ok {
+			// timeout kills itself together with a Docker that ignores its first signal.
+			st, _ := exit.Sys().(syscall.WaitStatus)
+			if slices.Contains([]int{124, 137}, exit.ExitCode()) || st.Signaled() && st.Signal() == syscall.SIGKILL {
+				return errors.New(DockerSilent)
+			}
 		}
 		return err
 

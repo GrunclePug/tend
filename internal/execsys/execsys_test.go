@@ -227,7 +227,7 @@ func TestReboot(t *testing.T) {
 
 func TestContainers(t *testing.T) {
 	isActive := []string{"systemctl", "is-active", "--quiet", "docker.service"}
-	for ending, silent := range map[string]bool{"exit 0": false, "exit 1": false, "exit 124": true, "exit 137": true, "kill -KILL $$": true} {
+	for ending, silent := range map[string]bool{"exit 0": false, "exit 1": false, "exit 124": true, "exit 137": true, "kill -KILL $$": true, "kill -SEGV $$": false} {
 		d, calls, _ := fakeDeps(t, t.TempDir())
 		d.RunCmd = func(name string, args []string, _ []string, _ io.Writer) error {
 			*calls = append(*calls, append([]string{name}, args...))

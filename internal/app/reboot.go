@@ -100,6 +100,9 @@ func (r *runner) rebootCmd(ctx context.Context, args []string) int {
 		return r.emitRunError(jsonOut, errNoAllowedBin(binErr))
 	}
 	if _, stderr, err := r.runCaptured(ctx, nil, "sudo", []string{"-n", tendBin, "exec-system", "-proto", "1", "-op", "reboot"}); err != nil {
+		if busy := osbackend.SystemBusy(ctx, backend); len(busy) > 0 { // root saw it first
+			return answer("busy", reason, busy...)
+		}
 		return r.emitRunError(jsonOut, errors.New(report.SanitizeSummary(firstErrLine(stderr, err), 240)))
 	}
 	return answer("restarting", reason)

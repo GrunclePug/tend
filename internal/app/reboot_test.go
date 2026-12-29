@@ -101,6 +101,14 @@ func TestRebootIgnoresItsOwnAccount(t *testing.T) {
 	}
 }
 
+func TestRebootWhenRootSeesALockFirst(t *testing.T) {
+	f := newRebootFixture(t)
+	f.stubs.WriteLogged("sudo", `: >"`+filepath.Join(f.stubs.StateDir, "pacman", "db.lck")+`"; echo "tend: exec-system: pacman is busy: its database is locked" >&2; exit 1`)
+	if code, rep, _ := f.reboot(); code != 0 || rep.Status != "busy" || !slices.Equal(rep.Busy, []report.Busy{{Name: "pacman", Reason: "its database is locked"}}) {
+		t.Errorf("exit %d, %+v", code, rep)
+	}
+}
+
 func TestRebootStopsWhenAsked(t *testing.T) {
 	f := newRebootFixture(t)
 	stop := make(chan struct{})
