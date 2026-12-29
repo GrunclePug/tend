@@ -154,8 +154,8 @@ func TestRebootBusy(t *testing.T) {
 			f.stubs.WriteFile("pacman/db.lck", "")
 		}, []report.Busy{{Name: "pacman", Reason: "its database is locked"}}},
 		"told systemd": {func(t *testing.T, f *fakeFixture) {
-			f.stubs.Write("busctl", `printf '%s\n' '{"type":"a(ssssuu)","data":[[["shutdown:sleep","apt","upgrading\nnow","block",0,1],["shutdown","session","saving","delay",0,2]]]}'`)
-		}, []report.Busy{{Name: "apt", Reason: "upgrading now"}}},
+			f.stubs.Write("busctl", `printf '%s\n' '{"type":"a(ssssuu)","data":[[["shutdown:sleep","apt","upgrading\nnow","block",0,1],["shutdown","session","saving","delay",0,2],["shutdown","backup","copying","block-weak",0,3]]]}'`)
+		}, []report.Busy{{Name: "apt", Reason: "upgrading now"}, {Name: "backup", Reason: "copying"}}},
 		"systemd doesn't answer": {func(t *testing.T, f *fakeFixture) {
 			f.stubs.Write("busctl", `echo "no bus" >&2; exit 1`)
 		}, []report.Busy{{Name: "systemd", Reason: "can't tell what a restart would interrupt: busctl: exit status 1: no bus"}}},

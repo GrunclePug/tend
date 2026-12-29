@@ -114,7 +114,7 @@ func shutdownInhibitors(ctx context.Context) ([]report.Busy, error) {
 		if len(row) < 4 {
 			return nil, fmt.Errorf("unexpected answer from busctl: %.100q", out)
 		}
-		if slices.Contains(strings.Split(fmt.Sprint(row[0]), ":"), "shutdown") && row[3] == "block" {
+		if slices.Contains(strings.Split(fmt.Sprint(row[0]), ":"), "shutdown") && row[3] != "delay" {
 			busy = append(busy, report.Busy{
 				Name:   report.SanitizeSummary(fmt.Sprint(row[1]), 60),
 				Reason: report.SanitizeSummary(fmt.Sprint(row[2]), 200),
