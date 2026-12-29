@@ -32,6 +32,7 @@ true
 /usr/bin/tend restart --json -- 'some-service'
 /usr/bin/tend dot-fetch --json
 /usr/bin/tend containers --json
+/usr/bin/tend reboot --json
 /usr/local/bin/tend check --json
 /usr/local/bin/tend check --json --probe-sudo --run-id 'bp-20260102T030405Z-0123456789ab'
 /usr/local/bin/tend run --non-interactive --json --run-id 'bp-20260102T030405Z-0123456789ab' --dot-rev '0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a' --apply-safe-arcus --approve-clean
@@ -45,3 +46,4 @@ true
 /usr/local/bin/tend restart --json -- 'some-service'
 /usr/local/bin/tend dot-fetch --json
 /usr/local/bin/tend containers --json
+/usr/local/bin/tend reboot --json
