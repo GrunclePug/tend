@@ -1,7 +1,6 @@
 package app
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"flag"
@@ -78,10 +77,7 @@ func (r *runner) updateCmd(ctx context.Context, args []string) int {
 			fmt.Fprintln(r.stderr, "tend update: interactive confirmation required (pass -y to confirm)")
 			return exitFail
 		}
-		fmt.Fprint(r.stdout, "Proceed? [y/N] ")
-		line, _ := bufio.NewReader(r.env.Stdin).ReadString('\n')
-		ans := strings.ToLower(strings.TrimSpace(line))
-		if ans != "y" && ans != "yes" {
+		if !r.proceed() {
 			fmt.Fprintln(r.stderr, "tend update: aborted")
 			return exitFail
 		}

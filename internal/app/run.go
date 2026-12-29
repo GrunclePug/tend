@@ -745,7 +745,7 @@ func (r *runner) runPackagesStage(ctx context.Context, opts runOpts, backend str
 	switch backend {
 	case osbackend.BackendPacman:
 		if !opts.nonInteractive {
-			if err := r.runTTY("sudo", []string{"pacman", "-Syu"}); err != nil {
+			if err := r.upgradePacman(ctx); err != nil {
 				return report.StageResult{
 					Stage:      "packages",
 					Outcome:    report.OutcomeFailed,
@@ -798,7 +798,10 @@ func (r *runner) runPackagesStage(ctx context.Context, opts runOpts, backend str
 					DurationMS: r.env.Now().Sub(start).Milliseconds(),
 				}
 			}
-			if err := r.runTTY("sudo", []string{"apt-get", "upgrade", "--with-new-pkgs"}); err != nil {
+			// Starting the update was the yes. This never removes a package, whatever
+			// apt's configuration says, and it stops where it would have to change a
+			// held one.
+			if err := r.runTTY("sudo", []string{"apt-get", "upgrade", "--with-new-pkgs", "--no-auto-remove", "-y"}); err != nil {
 				return report.StageResult{
 					Stage:      "packages",
 					Outcome:    report.OutcomeFailed,
@@ -884,10 +887,10 @@ func (r *runner) runArcusStage(ctx context.Context, opts runOpts, repo *dotgit.R
 		cancel()
 		if strings.Contains(out, "Update ") {
 			r.logf("==> [arcus] newer arcus release available; running arcus update")
-			_ = r.runTTY("arcus", []string{"update"})
+			_ = r.runTTY("arcus", []string{"update", "-y"})
 		}
 
-		if err := r.runTTY("arcus", []string{"apply"}); err != nil {
+		if err := r.runTTY("arcus", r.arcusApplyArgs(ctx)); err != nil {
 			return report.StageResult{
 				Stage:      "arcus",
 				Outcome:    report.OutcomeFailed,

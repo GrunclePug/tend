@@ -68,17 +68,20 @@ EOF
     # package is the only source, so the mirrors cannot outlast the lock.
     rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*
     mkdir -p /tmp/repo/smoke/DEBIAN
-    for v in 1 2; do
+    for v in 1 2 3; do
       printf "Package: tend-smoke\nVersion: %s\nArchitecture: all\nMaintainer: none\nDescription: test\n" "$v" >/tmp/repo/smoke/DEBIAN/control
       dpkg-deb -b /tmp/repo/smoke "/tmp/repo/$v.deb" >/dev/null
     done
     dpkg -i /tmp/repo/1.deb >/dev/null
-    {
-      cat /tmp/repo/smoke/DEBIAN/control
-      echo "Filename: ./2.deb"
-      echo "Size: $(stat -c %s /tmp/repo/2.deb)"
-      echo "SHA256: $(sha256sum /tmp/repo/2.deb | cut -d" " -f1)"
-    } >/tmp/repo/Packages
+    publish() {
+      {
+        dpkg-deb -f "/tmp/repo/$1.deb"
+        echo "Filename: ./$1.deb"
+        echo "Size: $(stat -c %s "/tmp/repo/$1.deb")"
+        echo "SHA256: $(sha256sum "/tmp/repo/$1.deb" | cut -d" " -f1)"
+      } >/tmp/repo/Packages
+    }
+    publish 2
     echo "deb [trusted=yes] file:/tmp/repo ./" >/etc/apt/sources.list.d/smoke.list
     perl -MFcntl -e "open(F, q(>), q(/var/cache/apt/archives/lock)) or die; \$l = pack(q(s! s! x4 q q i x4), F_WRLCK, 0, 0, 0, 0); fcntl(F, F_SETLK, \$l) or die; sleep 10" &
     err=$(su - tester -c "$upgrade" 2>&1 >/dev/null) || { echo "$err" >&2; exit 1; }
@@ -97,6 +100,13 @@ EOF
       echo "ERROR: apt-upgrade waited for a broken package source!" >&2
       exit 1
     fi
+
+    # Verify an update on a terminal upgrades without a question: nobody answers.
+    rm /etc/apt/sources.list.d/broken.list
+    publish 3
+    echo "tester ALL=(root) NOPASSWD: /usr/bin/apt-get" >/etc/sudoers.d/attended
+    timeout 60 script -qec "su - tester -c \"/usr/local/bin/tend --only packages\"" /dev/null </dev/null
+    dpkg-query -W -f "\${Version}" tend-smoke | grep -qx 3
     echo "OK: '"$img"'"
   '
 done

@@ -76,6 +76,13 @@ tend update                                 # checksum-verified self-update (/us
 tend version                                # print version and exit
 ```
 
+Starting `tend` on a terminal is the yes to an ordinary update, so `pacman`, `apt-get`, `arcus update` and `arcus apply` run without another question. They still ask, or stop, if something else would happen:
+
+* `pacman` asks if the upgrade would replace a package, put a version that isn't newer in place of an installed one, conflict with an installed package, need a held one (`IgnorePkg`, `IgnoreGroup`) or bring a new one that may be one of several to choose from, or if `tend` can't tell. It imports a missing signing key by itself, and by default accepts it only if a key it already trusts has signed it.
+* `apt-get` never removes a package here, and stops rather than change a held one. `dpkg` still asks about configuration files you edited.
+* `arcus apply` asks about a plan that removes or replaces something, and about [a few other things](https://github.com/grunclepug/arcus/blob/master/docs/configuration.md#confirmation). An `arcus` older than 0.26.0 always asks.
+* The AUR helper asks as usual, and so does `tend` before it restarts a service.
+
 ### Configuration
 
 `tend` reads `~/.config/tend/config.toml` (or `$XDG_CONFIG_HOME/tend/config.toml` when set to an absolute path) once at startup before any dotfiles pull. Run state defaults to `~/.local/state/tend` and follows an absolute `XDG_STATE_HOME`. Unknown keys are rejected. Every key is optional:
