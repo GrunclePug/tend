@@ -14,6 +14,7 @@ import (
 	"github.com/grunclepug/rig/flock"
 
 	"github.com/grunclepug/tend/internal/config"
+	"github.com/grunclepug/tend/internal/execsys"
 	"github.com/grunclepug/tend/internal/osbackend"
 	"github.com/grunclepug/tend/internal/report"
 )
@@ -80,7 +81,12 @@ func (r *runner) rebootCmd(ctx context.Context, args []string) int {
 	}()
 
 	// The machine's own checks can take a minute, so what they can't know about is looked up after them.
-	busy := append(r.busyChecks(ctx, cfg.Busy), r.systemBusy(ctx, backend)...)
+	busy := r.busyChecks(ctx, cfg.Busy)
+	busy = append(busy, osbackend.SystemBusy(ctx, backend)...)
+	busy = append(busy, osbackend.OtherAccountsBusy(r.systemPath("proc"), os.Getuid())...)
+	if flock.IsHeld(r.arcusLockPath()) {
+		busy = append(busy, report.Busy{Name: "arcus", Reason: "already running (lock held)"})
+	}
 	if r.stopRequested() || ctx.Err() != nil {
 		return r.emitRunError(jsonOut, errors.New("reboot: stopped before the restart"))
 	}
@@ -95,22 +101,13 @@ func (r *runner) rebootCmd(ctx context.Context, args []string) int {
 		return r.emitRunError(jsonOut, errNoAllowedBin(binErr))
 	}
 	if _, stderr, err := r.runCaptured(ctx, nil, "sudo", []string{"-n", tendBin, "exec-system", "-proto", "1", "-op", "reboot"}); err != nil {
-		if busy := r.systemBusy(ctx, backend); len(busy) > 0 { // root saw it first
-			return answer("busy", reason, busy...)
+		if _, seen, ok := strings.Cut(stderr, execsys.RebootBusy); ok { // it started since the look above
+			name, why, _ := strings.Cut(seen, ": ")
+			return answer("busy", reason, report.Busy{Name: name, Reason: report.SanitizeSummary(why, 200)})
 		}
 		return r.emitRunError(jsonOut, errors.New(report.SanitizeSummary(firstErrLine(stderr, err), 240)))
 	}
 	return answer("restarting", reason)
-}
-
-// systemBusy looks for what is running, whatever the machine's own checks say.
-func (r *runner) systemBusy(ctx context.Context, backend string) []report.Busy {
-	var busy []report.Busy
-	if flock.IsHeld(r.arcusLockPath()) {
-		busy = append(busy, report.Busy{Name: "arcus", Reason: "already running (lock held)"})
-	}
-	busy = append(busy, osbackend.SystemBusy(ctx, backend)...)
-	return append(busy, osbackend.OtherAccountsBusy(r.systemPath("proc"), os.Getuid())...)
 }
 
 // busyChecks runs the machine's own checks side by side and returns those that don't say it's free.

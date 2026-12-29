@@ -47,6 +47,9 @@ const (
 	DockerStopped = "docker isn't running"
 )
 
+// RebootBusy starts the error of reboot that names what is running, and why.
+const RebootBusy = "the machine is busy: "
+
 var (
 	pkgNameRe    = regexp.MustCompile(`^[a-z0-9@_+][a-z0-9@._+-]*$`)
 	depSpecRe    = regexp.MustCompile(`^([a-z0-9@_+][a-z0-9@._+-]*|[A-Za-z0-9_+][A-Za-z0-9._+-]*\.so)((>=|<=|=|>|<)[A-Za-z0-9._:+-]+)?$`)
@@ -211,9 +214,9 @@ func RunWithDeps(args []string, d Deps) error {
 		return err
 
 	case "reboot":
-		// Whether the machine may restart isn't up to the user, who has run its own checks. The ones
-		// without them are repeated: something may have started since, and older versions of systemd let
-		// root restart anyway.
+		// Whether the machine may restart isn't up to the user, who has run its own checks. The looks
+		// at pacman, systemd's locks and other accounts are repeated: something may have started since, and
+		// older versions of systemd let root restart anyway.
 		cfg, err := d.LoadReboot(u.HomeDir)
 		if err != nil {
 			return err
@@ -225,7 +228,7 @@ func RunWithDeps(args []string, d Deps) error {
 			return errors.New("exec-system: no restart is due")
 		}
 		if busy := d.SystemBusy(uidInt); len(busy) > 0 {
-			return fmt.Errorf("exec-system: %s is busy: %s", busy[0].Name, busy[0].Reason)
+			return errors.New(RebootBusy + busy[0].Name + ": " + busy[0].Reason)
 		}
 		// The delay lets the answer get through before the network goes down.
 		return d.RunCmd("systemctl", []string{"reboot", "--when=+5s"}, nil, d.Stderr)

@@ -12,6 +12,7 @@ import (
 
 	"github.com/grunclepug/rig/flock"
 
+	"github.com/grunclepug/tend/internal/execsys"
 	"github.com/grunclepug/tend/internal/report"
 )
 
@@ -101,10 +102,10 @@ func TestRebootIgnoresItsOwnAccount(t *testing.T) {
 	}
 }
 
-func TestRebootWhenRootSeesALockFirst(t *testing.T) {
+func TestRebootWhenRootSeesItFirst(t *testing.T) {
 	f := newRebootFixture(t)
-	f.stubs.WriteLogged("sudo", `: >"`+filepath.Join(f.stubs.StateDir, "pacman", "db.lck")+`"; echo "tend: exec-system: pacman is busy: its database is locked" >&2; exit 1`)
-	if code, rep, _ := f.reboot(); code != 0 || rep.Status != "busy" || !slices.Equal(rep.Busy, []report.Busy{{Name: "pacman", Reason: "its database is locked"}}) {
+	f.stubs.WriteLogged("sudo", `echo "sudo: unable to resolve host" >&2; echo "tend: `+execsys.RebootBusy+`apt: upgrading: 3 left" >&2; exit 1`)
+	if code, rep, _ := f.reboot(); code != 0 || rep.Status != "busy" || !slices.Equal(rep.Busy, []report.Busy{{Name: "apt", Reason: "upgrading: 3 left"}}) {
 		t.Errorf("exit %d, %+v", code, rep)
 	}
 }

@@ -205,7 +205,7 @@ func TestReboot(t *testing.T) {
 		"due":          {cfg: on, due: due},
 		"not due":      {cfg: on, due: func() (bool, string) { return false, "" }, wantErr: "no restart is due"},
 		"not allowed":  {due: due, wantErr: "doesn't allow restarts"},
-		"busy":         {cfg: on, due: due, busy: []report.Busy{{Name: "apt", Reason: "upgrading"}}, wantErr: "apt is busy: upgrading"},
+		"busy":         {cfg: on, due: due, busy: []report.Busy{{Name: "apt", Reason: "upgrading"}}, wantErr: RebootBusy + "apt: upgrading"},
 		"a wrong file": {loadErr: errors.New("only root can change"), due: due, wantErr: "only root can change"},
 	} {
 		d, calls, _ := fakeDeps(t, t.TempDir())
