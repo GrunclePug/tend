@@ -9,7 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/grunclepug/tend/internal/report"
@@ -50,6 +52,47 @@ func SystemBusy(ctx context.Context, backend string) []report.Busy {
 		inhibitors = []report.Busy{{Name: "systemd", Reason: "can't tell what a restart would interrupt: " + report.SanitizeSummary(err.Error(), 200)}}
 	}
 	return append(busy, inhibitors...)
+}
+
+// OtherAccountsBusy lists the tend and arcus processes of other accounts. Their locks are in their own
+// homes, where this one can't look. The root part, exec-system, belongs to a process that is listed itself.
+func OtherAccountsBusy(procDir string, uid int) []report.Busy {
+	unknown := func(err error) []report.Busy {
+		return []report.Busy{{Name: "tend", Reason: "can't tell whether another account runs it: " + report.SanitizeSummary(err.Error(), 200)}}
+	}
+	// With the mount option hidepid, other accounts' processes can't be seen, and neither can the first one.
+	if _, err := os.ReadFile(filepath.Join(procDir, "1", "cmdline")); err != nil {
+		return unknown(err)
+	}
+	dirs, err := os.ReadDir(procDir)
+	if err != nil {
+		return unknown(err)
+	}
+	running := map[string]bool{}
+	for _, d := range dirs {
+		if _, err := strconv.Atoi(d.Name()); err != nil {
+			continue
+		}
+		info, err := d.Info()
+		if err != nil {
+			continue // it has ended
+		}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && int(st.Uid) == uid {
+			continue
+		}
+		cmdline, _ := os.ReadFile(filepath.Join(procDir, d.Name(), "cmdline"))
+		program, args, _ := strings.Cut(string(cmdline), "\x00")
+		if arg, _, _ := strings.Cut(args, "\x00"); arg != "exec-system" {
+			running[filepath.Base(program)] = true
+		}
+	}
+	var busy []report.Busy
+	for _, name := range []string{"tend", "arcus"} {
+		if running[name] {
+			busy = append(busy, report.Busy{Name: name, Reason: "another account runs it"})
+		}
+	}
+	return busy
 }
 
 func shutdownInhibitors(ctx context.Context) ([]report.Busy, error) {

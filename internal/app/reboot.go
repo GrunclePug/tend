@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -82,6 +83,7 @@ func (r *runner) rebootCmd(ctx context.Context, args []string) int {
 	if flock.IsHeld(r.arcusLockPath()) {
 		busy = append(busy, report.Busy{Name: "arcus", Reason: "already running (lock held)"})
 	}
+	busy = append(busy, osbackend.OtherAccountsBusy(cmp.Or(r.env.ProcDir, "/proc"), os.Getuid())...)
 	busy = append(busy, osbackend.SystemBusy(ctx, backend)...)
 	busy = append(busy, r.busyChecks(ctx, cfg.Busy)...)
 	if len(busy) > 0 {
@@ -113,7 +115,8 @@ func (r *runner) busyChecks(ctx context.Context, checks []config.BusyCheck) []re
 			case ctx.Err() != nil:
 				reasons[i] = fmt.Sprintf("no answer within %s", c.Timeout)
 			case err != nil:
-				reasons[i] = report.SanitizeSummary(firstErrLine(stdout+"\n"+stderr, err), 200)
+				// The text can be empty, and an empty reason means free.
+				reasons[i] = cmp.Or(report.SanitizeSummary(firstErrLine(stdout+"\n"+stderr, err), 200), err.Error())
 			}
 		})
 	}

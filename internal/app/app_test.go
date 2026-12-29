@@ -33,6 +33,7 @@ type fakeFixture struct {
 	tendBin   string
 
 	rebootFile string
+	procDir    string
 }
 
 func newFakeFixture(t *testing.T, backend string, writeFullConfig bool) *fakeFixture {
@@ -89,6 +90,7 @@ func newFakeFixture(t *testing.T, backend string, writeFullConfig bool) *fakeFix
 		tendBin:   BinPathUsr,
 
 		rebootFile: filepath.Join(base, "no-reboot.toml"),
+		procDir:    filepath.Join(base, "proc"),
 	}
 
 	if writeFullConfig {
@@ -186,6 +188,7 @@ func (f *fakeFixture) run(args ...string) (int, string, string) {
 		Version:          "0.2.0",
 		TendBin:          f.tendBin,
 		RebootFile:       f.rebootFile,
+		ProcDir:          f.procDir,
 		Hostname:         func() (string, error) { return "testbox", nil },
 		InsideUnitCgroup: func(string) bool { return false },
 	})

@@ -25,7 +25,20 @@ func newRebootFixture(t *testing.T) *fakeFixture {
 	f.stubs.Write("busctl", noInhibitors)
 	f.rebootFile = filepath.Join(f.base, "reboot.toml")
 	f.writeReboot("enabled = true\n")
+	f.process("1", "/sbin/init")
 	return f
+}
+
+// process adds a process of this test's own account.
+func (f *fakeFixture) process(pid string, args ...string) {
+	f.t.Helper()
+	dir := filepath.Join(f.procDir, pid)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "cmdline"), []byte(strings.Join(args, "\x00")+"\x00"), 0o644); err != nil {
+		f.t.Fatal(err)
+	}
 }
 
 func (f *fakeFixture) writeReboot(content string) {
@@ -63,6 +76,14 @@ func TestReboot(t *testing.T) {
 	}
 	if _, out, _ := f.run("reboot"); !strings.HasPrefix(out, "restarting in a few seconds (running kernel") {
 		t.Errorf("without --json: %q", out)
+	}
+}
+
+func TestRebootIgnoresItsOwnAccount(t *testing.T) {
+	f := newRebootFixture(t)
+	f.process("7", "tend", "reboot", "--json")
+	if _, rep, _ := f.reboot("-n"); rep.Status != "free" {
+		t.Errorf("%+v", rep)
 	}
 }
 
@@ -149,6 +170,17 @@ func TestRebootBusy(t *testing.T) {
 			f.stubs.Write("backup-idle", `exit 3`)
 			f.writeReboot(check("backup", `["backup-idle"]`))
 		}, []report.Busy{{Name: "backup", Reason: "exit status 3"}}},
+		"check that prints only a color": {func(t *testing.T, f *fakeFixture) {
+			f.stubs.Write("backup-idle", `printf '\033[0m\n'; exit 3`)
+			f.writeReboot(check("backup", `["backup-idle"]`))
+		}, []report.Busy{{Name: "backup", Reason: "exit status 3"}}},
+		"check that prints only a zero byte": {func(t *testing.T, f *fakeFixture) {
+			f.stubs.Write("backup-idle", `printf '\000'; exit 3`)
+			f.writeReboot(check("backup", `["backup-idle"]`))
+		}, []report.Busy{{Name: "backup", Reason: "exit status 3"}}},
+		"other accounts can't be seen": {func(t *testing.T, f *fakeFixture) {
+			f.procDir = "/dev/null"
+		}, []report.Busy{{Name: "tend", Reason: "can't tell whether another account runs it: open /dev/null/1/cmdline: not a directory"}}},
 		"missing check": {func(t *testing.T, f *fakeFixture) {
 			f.writeReboot(check("backup", `["not-there"]`))
 		}, []report.Busy{{Name: "backup", Reason: `exec: "not-there": executable file not found in $PATH`}}},
