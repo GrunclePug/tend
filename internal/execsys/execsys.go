@@ -41,8 +41,11 @@ const AptBusyNotice = "tend: apt is busy, waiting for it to finish\n"
 // because {{json .}} would also measure their disks and print all labels.
 const dockerFormat = `{{.Names|json}}{{.Image|json}}{{.State|json}}{{.Status|json}}{{.Ports|json}}{{"com.docker.compose.project"|.Label|json}}`
 
-// DockerSilent is the error of containers when Docker runs but takes too long.
-const DockerSilent = "docker doesn't answer"
+// The errors of containers that say how Docker is.
+const (
+	DockerSilent  = "docker doesn't answer" // it runs, but takes too long
+	DockerStopped = "docker isn't running"
+)
 
 var (
 	pkgNameRe    = regexp.MustCompile(`^[a-z0-9@_+][a-z0-9@._+-]*$`)
@@ -195,7 +198,7 @@ func RunWithDeps(args []string, d Deps) error {
 		// Whoever may use Docker's socket is as good as root, so this reads one fixed list. Asking would
 		// start a Docker that only runs when somebody needs it.
 		if err := d.RunCmd("systemctl", []string{"is-active", "--quiet", "docker.service"}, nil, d.Stderr); err != nil {
-			return errors.New("exec-system: Docker isn't running")
+			return errors.New(DockerStopped)
 		}
 		err := d.RunCmd("timeout", []string{"-k", "5", "15", "/usr/bin/docker", "ps", "--all", "--format", dockerFormat}, nil, d.Stderr)
 		if exit, ok := errors.AsType[*exec.ExitError](err); ok {

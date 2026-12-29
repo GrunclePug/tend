@@ -75,6 +75,8 @@ func (r *runner) dockerContainers(ctx context.Context) (status string, list []co
 			return "not_allowed", nil, nil
 		case strings.Contains(last, execsys.DockerSilent):
 			return "no_answer", nil, nil
+		case strings.Contains(last, execsys.DockerStopped): // since the look above
+			return "not_running", nil, nil
 		}
 		return "", nil, errors.New(report.SanitizeSummary(firstErrLine(stderr, err), 240))
 	}
