@@ -24,6 +24,7 @@ func TestContainers(t *testing.T) {
 		"none":        {docker: "exit 9", active: "exit 0", sudo: "exit 0", wantStatus: "ok", want: []container{}},
 		"no docker":   {active: "exit 0", sudo: two, wantStatus: "not_installed"},
 		"not running": {docker: "exit 9", active: "exit 3", sudo: two, wantStatus: "not_running"},
+		"other rules": {docker: "exit 9", active: "exit 0", sudo: `echo "Sorry, user me is not allowed to execute '/usr/bin/tend' as root on here." >&2; exit 1`, wantStatus: "not_allowed"},
 		"no rule":     {docker: "exit 9", active: "exit 0", sudo: `echo "sudo: unable to resolve host" >&2; echo "sudo: a password is required" >&2; exit 1`, wantStatus: "not_allowed"},
 		"silent":      {docker: "exit 9", active: "exit 0", sudo: `echo "sudo: unable to resolve host" >&2; echo "tend: ` + execsys.DockerSilent + `" >&2; exit 1`, wantStatus: "no_answer"},
 		"broken":      {docker: "exit 9", active: "exit 0", sudo: `echo "permission denied" >&2; exit 1`, wantStatus: "blocked", wantError: "permission denied"},

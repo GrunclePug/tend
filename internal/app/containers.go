@@ -71,7 +71,7 @@ func (r *runner) dockerContainers(ctx context.Context) (status string, list []co
 		// sudo may also warn before it starts a command, so only the last word counts.
 		lines := strings.Split(strings.TrimSpace(stderr), "\n")
 		switch last := lines[len(lines)-1]; {
-		case strings.HasPrefix(last, "sudo"):
+		case strings.HasPrefix(last, "sudo"), strings.HasPrefix(last, "Sorry, user"):
 			return "not_allowed", nil, nil
 		case strings.Contains(last, execsys.DockerSilent):
 			return "no_answer", nil, nil

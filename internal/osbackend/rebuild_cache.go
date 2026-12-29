@@ -79,8 +79,8 @@ func pacmanDBDir(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("pacman-conf: %w", err)
 	}
 	dir := strings.TrimSpace(out)
-	if dir == "" {
-		return "", errors.New("pacman-conf: empty answer")
+	if !filepath.IsAbs(dir) {
+		return "", fmt.Errorf("pacman-conf: unexpected answer %.100q", dir)
 	}
 	return filepath.Clean(dir), nil
 }

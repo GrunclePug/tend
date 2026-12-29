@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/grunclepug/tend/internal/config"
+	"github.com/grunclepug/tend/internal/report"
 )
 
 func TestParseArgsStrict(t *testing.T) {
@@ -198,16 +199,19 @@ func TestReboot(t *testing.T) {
 		cfg     config.Reboot
 		loadErr error
 		due     func() (bool, string)
+		busy    []report.Busy
 		wantErr string
 	}{
 		"due":          {cfg: on, due: due},
 		"not due":      {cfg: on, due: func() (bool, string) { return false, "" }, wantErr: "no restart is due"},
 		"not allowed":  {due: due, wantErr: "doesn't allow restarts"},
+		"busy":         {cfg: on, due: due, busy: []report.Busy{{Name: "apt", Reason: "upgrading"}}, wantErr: "apt is busy: upgrading"},
 		"a wrong file": {loadErr: errors.New("only root can change"), due: due, wantErr: "only root can change"},
 	} {
 		d, calls, _ := fakeDeps(t, t.TempDir())
 		d.LoadReboot = func(string) (config.Reboot, error) { return tt.cfg, tt.loadErr }
 		d.RebootDue = tt.due
+		d.SystemBusy = func() []report.Busy { return tt.busy }
 		err := RunWithDeps([]string{"-proto", "1", "-op", "reboot"}, d)
 		if tt.wantErr != "" {
 			if err == nil || !strings.Contains(err.Error(), tt.wantErr) || len(*calls) != 0 {

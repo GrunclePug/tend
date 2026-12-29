@@ -23,6 +23,7 @@ import (
 
 	"github.com/grunclepug/tend/internal/config"
 	"github.com/grunclepug/tend/internal/osbackend"
+	"github.com/grunclepug/tend/internal/report"
 )
 
 const ProtocolVersion = "1"
@@ -58,6 +59,7 @@ type Deps struct {
 	AptFetching  func() bool // another process holds apt's download lock
 	LoadReboot   func(home string) (config.Reboot, error)
 	RebootDue    func() (bool, string)
+	SystemBusy   func() []report.Busy
 	StageBaseDir string // defaults to /var/tmp
 	RunCmd       func(name string, args []string, extraEnv []string, stderr io.Writer) error
 	Stdout       io.Writer
@@ -77,6 +79,10 @@ func defaultDeps(stdout, stderr io.Writer) Deps {
 		RebootDue: func() (bool, string) {
 			backend, _ := osbackend.Detect()
 			return osbackend.RebootDue(context.Background(), backend)
+		},
+		SystemBusy: func() []report.Busy {
+			backend, _ := osbackend.Detect()
+			return osbackend.SystemBusy(context.Background(), backend)
 		},
 		StageBaseDir: "/var/tmp",
 		RunCmd: func(name string, args []string, extraEnv []string, stderr io.Writer) error {
@@ -198,7 +204,8 @@ func RunWithDeps(args []string, d Deps) error {
 		return err
 
 	case "reboot":
-		// The user has looked for what is running. Whether the machine may restart at all isn't up to them.
+		// Whether the machine may restart isn't up to the user, who has run its own checks. The ones that
+		// belong to the system are repeated, because older versions of systemd let root restart anyway.
 		cfg, err := d.LoadReboot(u.HomeDir)
 		if err != nil {
 			return err
@@ -208,6 +215,9 @@ func RunWithDeps(args []string, d Deps) error {
 		}
 		if due, _ := d.RebootDue(); !due {
 			return errors.New("exec-system: no restart is due")
+		}
+		if busy := d.SystemBusy(); len(busy) > 0 {
+			return fmt.Errorf("exec-system: %s is busy: %s", busy[0].Name, busy[0].Reason)
 		}
 		// The delay lets the answer get through before the network goes down.
 		return d.RunCmd("systemctl", []string{"reboot", "--when=+5s"}, nil, d.Stderr)

@@ -181,7 +181,7 @@ Comparisons are read-only and may show sensitive values. Tend only offers them w
 <user> ALL=(root) NOPASSWD: /usr/bin/tend exec-system -proto 1 -op pacman-install-aur -- *
 <user> ALL=(root) NOPASSWD: /usr/bin/tend exec-system -proto 1 -op pacman-remove -- *
 
-# Every distribution — optional `tend containers` and `tend reboot`:
+# Every distribution, with the path of its `tend` — optional `tend containers` and `tend reboot`:
 <user> ALL=(root) NOPASSWD: /usr/bin/tend exec-system -proto 1 -op containers
 <user> ALL=(root) NOPASSWD: /usr/bin/tend exec-system -proto 1 -op reboot
 
