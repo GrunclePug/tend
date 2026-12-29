@@ -59,7 +59,7 @@ EOF
     echo "APT::Update::Post-Invoke { \"sleep 300 &\"; };" >/etc/apt/apt.conf.d/99smoke
     apt-get update -qq -o "APT::Update::Pre-Invoke::=sleep 6" &
     sleep 2
-    err=$(timeout 120 su - tester -c "$upgrade" 2>&1 >/dev/null)
+    err=$(timeout 120 su - tester -c "$upgrade" 2>&1 >/dev/null) || { echo "$err" >&2; exit 1; }
     rm /etc/apt/apt.conf.d/99smoke
     wait
     grep -qx "$notice" <<<"$err"

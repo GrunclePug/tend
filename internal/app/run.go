@@ -22,6 +22,7 @@ import (
 
 	"github.com/grunclepug/tend/internal/config"
 	"github.com/grunclepug/tend/internal/dotgit"
+	"github.com/grunclepug/tend/internal/execsys"
 	"github.com/grunclepug/tend/internal/osbackend"
 	"github.com/grunclepug/tend/internal/report"
 )
@@ -2061,13 +2062,14 @@ func isSudoError(s string) bool {
 
 // aptErrorRe matches an error from apt or, when apt printed none, the one that
 // exec-system ends with. Warnings and the notice that apt is busy come first.
-var aptErrorRe = regexp.MustCompile(`(?m)^(E: |tend: apt-get ).*`)
+var aptErrorRe = regexp.MustCompile(`(?m)^(E: |tend: apt-get |tend: exec-system: ).*`)
 
 func aptErrLine(stderr string, err error) string {
 	if line := aptErrorRe.FindString(stderr); line != "" {
 		return line
 	}
-	return firstErrLine(stderr, err)
+	// Only the notice is left when exec-system is killed while it waits.
+	return firstErrLine(strings.ReplaceAll(stderr, execsys.AptBusyNotice, ""), err)
 }
 
 func firstErrLine(stderr string, err error) string {
