@@ -265,6 +265,32 @@ run = ["fixture-step"]
 	}
 }
 
+func TestRunIDIsUsedOnce(t *testing.T) {
+	f := newFakeFixture(t, "pacman", false)
+	f.writeConfig("[[step]]\nname = \"fixture-step\"\nrun = [\"fixture-step\"]\n")
+	f.stubs.WriteLogged("fixture-step", "exit 0")
+	args := []string{"run", "--only", "fixture-step", "--non-interactive", "--json", "--run-id", "job-1"}
+	if code, stdout, stderr := f.run(args...); code != exitOK {
+		t.Fatalf("first run: exit=%d, stdout=%q, stderr=%q", code, stdout, stderr)
+	}
+	path := filepath.Join(f.homeDir, ".local", "state", "tend", "runs", "job-1.json")
+	first, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	code, stdout, _ := f.run(args...)
+	if code != exitFail || !strings.Contains(stdout, `"status": "blocked"`) || !strings.Contains(stdout, `\"job-1\" is taken`) {
+		t.Errorf("second run: exit=%d, stdout=%q", code, stdout)
+	}
+	if n := strings.Count(f.calls(), "fixture-step"); n != 1 {
+		t.Errorf("the step ran %d times, want 1", n)
+	}
+	if now, err := os.ReadFile(path); err != nil || !bytes.Equal(now, first) {
+		t.Errorf("the first report has changed (%v):\n%s", err, now)
+	}
+}
+
 func TestCheckWithoutStateHome(t *testing.T) {
 	f := newFakeFixture(t, "pacman", false)
 	t.Chdir(t.TempDir())

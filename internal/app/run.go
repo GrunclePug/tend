@@ -197,6 +197,10 @@ func (r *runner) runCmd(ctx context.Context, args []string) int {
 		_ = lk.Close()
 		runtime.KeepAlive(lk)
 	}()
+	// Only the lock keeps another run from taking the ID after this look.
+	if report.HasRunState(r.tendStateDir(), opts.runID) {
+		return r.emitRunError(opts.jsonOut, fmt.Errorf("the run ID %q is taken, and `tend check --run-id` shows its report", opts.runID))
+	}
 
 	r.checkpoint(rep)
 	recordStage := func(st report.StageResult) {

@@ -151,7 +151,7 @@ On Arch, a restart is due when the running kernel is gone from `/usr/lib/modules
 
 ## Saved run reports
 
-Each run saves its report as `runs/<run_id>.json` in the state directory, updates it between stages and writes it a last time at the end. The newest 20 are kept, and `tend check --json` returns the last one as `run_state`. A run refused before it starts, because of a configuration error or because another run holds the lock, saves nothing.
+Each run saves its report as `runs/<run_id>.json` in the state directory, updates it between stages and writes it a last time at the end. The newest 20 are kept, and `tend check --json` returns the last one as `run_state`. A run refused before it starts, because of a configuration error or because another run holds the lock, saves nothing. `--run-id` gives a run an ID of your own. If there is already a report with it, the run is refused, so it never replaces another run's report.
 
 A report that cannot be saved never stops an update or changes its status or exit code. If the final report was not saved, `--json` output has a `run_state_error` field with the reason, and other runs show a warning in the summary. The field is absent when the report was saved. The first failed save before that is logged to stderr.
 

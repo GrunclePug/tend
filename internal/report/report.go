@@ -240,6 +240,12 @@ func WriteRunState(stateDir string, rep RunReport) error {
 	return nil
 }
 
+// HasRunState reports whether a run has saved a report with this ID.
+func HasRunState(stateDir, runID string) bool {
+	_, err := os.Lstat(filepath.Join(stateDir, "runs", runID+".json"))
+	return err == nil
+}
+
 // ReadRunState loads a specific run_id (if non-empty) or the most recently
 // modified run report under <stateDir>/runs/. If lockHeld is false and a
 // report still says "running", its Status is downgraded to "interrupted" so
