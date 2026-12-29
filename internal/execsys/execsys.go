@@ -59,7 +59,7 @@ type Deps struct {
 	AptFetching  func() bool // another process holds apt's download lock
 	LoadReboot   func(home string) (config.Reboot, error)
 	RebootDue    func() (bool, string)
-	SystemBusy   func() []report.Busy
+	SystemBusy   func(uid int) []report.Busy
 	StageBaseDir string // defaults to /var/tmp
 	RunCmd       func(name string, args []string, extraEnv []string, stderr io.Writer) error
 	Stdout       io.Writer
@@ -80,9 +80,9 @@ func defaultDeps(stdout, stderr io.Writer) Deps {
 			backend, _ := osbackend.Detect()
 			return osbackend.RebootDue(context.Background(), backend)
 		},
-		SystemBusy: func() []report.Busy {
+		SystemBusy: func(uid int) []report.Busy {
 			backend, _ := osbackend.Detect()
-			return osbackend.SystemBusy(context.Background(), backend)
+			return append(osbackend.SystemBusy(context.Background(), backend), osbackend.OtherAccountsBusy("/proc", uid)...)
 		},
 		StageBaseDir: "/var/tmp",
 		RunCmd: func(name string, args []string, extraEnv []string, stderr io.Writer) error {
@@ -208,8 +208,9 @@ func RunWithDeps(args []string, d Deps) error {
 		return err
 
 	case "reboot":
-		// Whether the machine may restart isn't up to the user, who has run its own checks. The ones that
-		// belong to the system are repeated, because older versions of systemd let root restart anyway.
+		// Whether the machine may restart isn't up to the user, who has run its own checks. The ones
+		// without them are repeated: something may have started since, and older versions of systemd let
+		// root restart anyway.
 		cfg, err := d.LoadReboot(u.HomeDir)
 		if err != nil {
 			return err
@@ -220,7 +221,7 @@ func RunWithDeps(args []string, d Deps) error {
 		if due, _ := d.RebootDue(); !due {
 			return errors.New("exec-system: no restart is due")
 		}
-		if busy := d.SystemBusy(); len(busy) > 0 {
+		if busy := d.SystemBusy(uidInt); len(busy) > 0 {
 			return fmt.Errorf("exec-system: %s is busy: %s", busy[0].Name, busy[0].Reason)
 		}
 		// The delay lets the answer get through before the network goes down.

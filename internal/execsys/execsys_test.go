@@ -211,7 +211,12 @@ func TestReboot(t *testing.T) {
 		d, calls, _ := fakeDeps(t, t.TempDir())
 		d.LoadReboot = func(string) (config.Reboot, error) { return tt.cfg, tt.loadErr }
 		d.RebootDue = tt.due
-		d.SystemBusy = func() []report.Busy { return tt.busy }
+		d.SystemBusy = func(uid int) []report.Busy {
+			if uid != os.Getuid() && os.Getuid() != 0 {
+				t.Errorf("%s: the account that asks is %d", name, uid)
+			}
+			return tt.busy
+		}
 		err := RunWithDeps([]string{"-proto", "1", "-op", "reboot"}, d)
 		if tt.wantErr != "" {
 			if err == nil || !strings.Contains(err.Error(), tt.wantErr) || len(*calls) != 0 {
