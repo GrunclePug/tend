@@ -159,11 +159,11 @@ restrict,command="/usr/bin/tend gate" ssh-ed25519 AAAA... backplane
 | `tend` | `check`, `dot-fetch`, `diff-aur`, `run`, `approve-aur`, `advise-aur`, `restart` |
 | `arcus` in `/usr/bin` or `/usr/local/bin` | `status`, and `apply`, `on`, `off` and `rollback` as a preview or with the hash of a plan |
 
-All of them only in their unattended form with JSON output or a plan hash. Everything else ends with exit status 126: a shell, `scp` and `sftp`, port forwarding, `sudo`, `tend update` and any other flag. Refused commands and those that change something are in the system log under `tend-gate`.
+All of them only in their unattended form with JSON output or a plan hash. Everything else ends with exit status 126: a shell, `scp` and `sftp`, `sudo`, `tend update` and any other flag. `restrict` turns off port forwarding and terminals. Refused commands and those that change something are in the system log under `tend-gate`.
 
 * `tend gate --read-only` leaves only the commands that change nothing.
 * The key can still do what an update does: upgrade packages, pull the dotfiles that are on their upstream, approve AUR commits and switch `arcus` modules. The gate can't tell whether a person asked for it.
-* Keep another key or a console login, because this one can't repair anything.
+* Keep another key or a console login, because this one can't repair anything. After going back to a `tend` without the gate, it can't even sign in until you update `tend` or change the line.
 
 ## Development
 

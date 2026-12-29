@@ -56,9 +56,10 @@ var (
 		{verb: "check", need: []string{"json"}, may: []string{"probe-sudo", "run-id"}},
 		{verb: "diff-aur", need: []string{"json"}, operands: ops(isPkgBase, isCommit)},
 		{verb: "dot-fetch", need: []string{"json"}},
+		{verb: "run", need: []string{"non-interactive", "json", "run-id", "only"}, changes: true},
 		{
 			verb: "run", need: []string{"non-interactive", "json", "run-id"},
-			may: []string{"dot-rev", "only", "skip", "apply-safe-arcus", "approve-clean"}, changes: true,
+			may: []string{"dot-rev", "skip", "apply-safe-arcus", "approve-clean"}, changes: true,
 		},
 		{verb: "approve-aur", need: []string{"json"}, may: []string{"network"}, operands: ops(isPkgBase, isCommit), changes: true},
 		// It changes nothing, but it starts a program that costs money and reads the network.

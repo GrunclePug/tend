@@ -156,6 +156,8 @@ func TestRefused(t *testing.T) {
 		run + " --only -x",
 		run + " --only dot-push",
 		run + " --skip packages,post-checks",
+		run + " --only packages,post-checks --skip packages",
+		run + " --only packages,post-checks --approve-clean",
 		run + " --dot-rev master",
 		run + " --dot-rev " + strings.ToUpper(commit),
 		run + " --dot-rev",
