@@ -7,9 +7,9 @@ BIN="$(realpath "${1:?usage: $0 <path-to-static-tend-binary>}")"
 NAME="tend-reboot-smoke-$$"
 trap 'podman rm -f -t 0 "$NAME-debian" "$NAME-ubuntu" "$NAME-arch" >/dev/null 2>&1 || true; podman rmi -f "$NAME-debian" "$NAME-ubuntu" "$NAME-arch" >/dev/null 2>&1 || true' EXIT
 
-# smoke <name> <image> <command that installs what the test needs> <command that makes a restart due>
+# smoke <name> <image> <command that installs what the test needs> <command that makes a restart due> <reason>
 smoke() {
-  local box="$NAME-$1" image="$2" install="$3" due="$4" out before
+  local box="$NAME-$1" image="$2" install="$3" due="$4" reason="$5" out before
   podman build -q -t "$box" - >/dev/null <<EOF
 FROM $image
 RUN $install && useradd -m -s /bin/bash tester && ssh-keygen -A
@@ -36,6 +36,15 @@ EOF
   allow() { podman exec -i "$box" install -D -m 0644 /dev/stdin /etc/tend/reboot.toml; }
   expect() { grep -qF -- "$2" <<<"$3" || { echo "ERROR: $1: $2 is missing in: $3" >&2; exit 1; }; }
 
+  if [ "$due" != true ]; then
+    allow <<<"enabled = true"
+    # The host's kernel runs here too. An older one, another flavour and the running one are no reason.
+    podman exec "$box" sh -c 'uname=$(uname -r) && touch "/boot/vmlinuz-1.${uname#*.}" "/boot/vmlinuz-99.${uname#*.}-other" "/boot/vmlinuz-$uname"'
+    # A newer one is no reason either in a container, which would get the host's again.
+    [ "$1" = debian ] || podman exec "$box" sh -c "$NEWER"
+    expect "$1, no newer kernel" '"status": "not_due"' "$(reboot)"
+    podman exec "$box" rm /etc/tend/reboot.toml
+  fi
   podman exec "$box" sh -c "$due"
   expect "$1, no file" '"status": "off"' "$(reboot)"
   expect "$1, no file, straight to root" "doesn't allow restarts" "$(direct)"
@@ -60,6 +69,7 @@ EOF
   before=$SECONDS
   out=$(reboot)
   expect "$1, free" '"status": "restarting"' "$out"
+  expect "$1, reason" "$reason" "$out"
   expect "$1, an update at the last moment" 'about to go down' "$(podman exec -u tester "$box" /usr/local/bin/tend --non-interactive --json 2>&1 || true)"
   timeout 60 podman wait "$box" >/dev/null || { echo "ERROR: $1 never went down" >&2; exit 1; }
   ((SECONDS - before >= 4)) || { echo "ERROR: $1 went down too early" >&2; exit 1; }
@@ -67,10 +77,13 @@ EOF
 }
 
 APT="apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends systemd systemd-sysv dbus sudo openssh-server >/dev/null"
-smoke debian docker.io/library/debian:13 "$APT" "touch /var/run/reboot-required" &
-smoke ubuntu docker.io/library/ubuntu:24.04 "$APT" "touch /var/run/reboot-required" &
+NEWER='uname=$(uname -r) && touch "/boot/vmlinuz-99.${uname#*.}"'
+# This Debian has no unattended-upgrades, so only the kernels say that a restart is due. It has to believe
+# that it isn't a container.
+smoke debian docker.io/library/debian:13 "$APT && ln -sf /bin/false /usr/bin/systemd-detect-virt" "$NEWER" "kernel 99." &
+smoke ubuntu docker.io/library/ubuntu:24.04 "$APT" "touch /var/run/reboot-required" "reboot-required present" &
 # The kernel of the host is never installed in the container, so a restart is always due.
-smoke arch docker.io/library/archlinux:base "pacman -Syu --noconfirm --needed systemd dbus sudo openssh >/dev/null" true &
+smoke arch docker.io/library/archlinux:base "pacman -Syu --noconfirm --needed systemd dbus sudo openssh >/dev/null" true "replaced on disk" &
 failed=0
 for job in $(jobs -p); do wait "$job" || failed=1; done
 exit $failed

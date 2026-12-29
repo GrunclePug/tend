@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -34,9 +35,82 @@ func RebootDue(ctx context.Context, backend string) (bool, string) {
 		if _, err := os.Stat(flag); err == nil {
 			return true, flag + " present"
 		}
+		// Debian only creates that file with a package such as unattended-upgrades, so look at the kernels
+		// too. Proxmox VE has its own way to choose the one it starts, and a container runs its host's.
+		if _, proxmox := Detect(); proxmox {
+			return false, ""
+		}
+		if _, _, err := runBoundedOutput(ctx, "systemd-detect-virt", []string{"--container", "--quiet"}, nil, nil); err == nil {
+			return false, ""
+		}
+		out, _, err := runBoundedOutput(ctx, "uname", []string{"-r"}, nil, nil)
+		var info syscall.Sysinfo_t
+		if err != nil || syscall.Sysinfo(&info) != nil {
+			return false, ""
+		}
+		running, started := strings.TrimSpace(out), time.Now().Add(-time.Duration(info.Uptime)*time.Second)
+		if newer := newerKernel(ctx, "/boot", running, started); newer != "" {
+			return true, "kernel " + newer + " is installed, but " + running + " is running"
+		}
 	}
 	return false, ""
 }
+
+// kernelRe splits a kernel's name into its version and its flavour: 6.12.57+deb13-amd64,
+// 6.1.0-28-cloud-amd64, 6.13-rc6-amd64, 6.12.9+bpo-686-pae.
+var kernelRe = regexp.MustCompile(`^(\d[^-+]*(?:-rc\d+)?(?:\+[^-]*|-\d[^-]*)?)-(.+)$`)
+
+// newerKernel returns the newest kernel of the running one's flavour that is newer and was installed since
+// the machine started. One that was there before is no reason: the boot loader chose another one, and
+// would again. So is one from the future, which the clock was wrong about.
+func newerKernel(ctx context.Context, bootDir, running string, started time.Time) string {
+	current := kernelRe.FindStringSubmatch(running)
+	if current == nil {
+		return ""
+	}
+	files, _ := filepath.Glob(filepath.Join(bootDir, "vmlinuz-*"))
+	newest, version := "", current[1]
+	for _, file := range files {
+		name := strings.TrimPrefix(filepath.Base(file), "vmlinuz-")
+		kernel := kernelRe.FindStringSubmatch(name)
+		if kernel == nil || kernel[2] != current[2] {
+			continue
+		}
+		// A package keeps the time its file was built as the time of the last change to the content.
+		var st syscall.Stat_t
+		if syscall.Stat(file, &st) != nil {
+			continue
+		}
+		if installed := time.Unix(st.Ctim.Unix()); installed.Before(started) || installed.After(time.Now()) {
+			continue
+		}
+		if _, _, err := runBoundedOutput(ctx, "dpkg", []string{"--compare-versions", debVersion(kernel[1]), "gt", debVersion(version)}, nil, nil); err == nil {
+			newest, version = name, kernel[1]
+		}
+	}
+	if newest == "" || !packagesComplete(ctx) {
+		return ""
+	}
+	return newest
+}
+
+// packagesComplete reports whether dpkg has finished with every package. A new kernel is in /boot before
+// its initramfs is, and stays there when that fails, so the machine might not start with it.
+func packagesComplete(ctx context.Context) bool {
+	out, _, err := runBoundedOutput(ctx, "dpkg-query", []string{"-W", "-f", "${db:Status-Status}\n"}, nil, nil)
+	if err != nil {
+		return false
+	}
+	for state := range strings.Lines(out) {
+		if !slices.Contains([]string{"installed", "config-files", "not-installed"}, strings.TrimSpace(state)) {
+			return false
+		}
+	}
+	return true
+}
+
+// debVersion makes dpkg put a release candidate before its release.
+func debVersion(kernel string) string { return strings.Replace(kernel, "-rc", "~rc", 1) }
 
 // SystemBusy lists what a restart would break on any machine: pacman, and whatever told systemd not to
 // shut down, as apt and firmware updates do.

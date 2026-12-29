@@ -143,7 +143,7 @@ A check that ends with exit status 0 says that the machine may restart. Any othe
 
 With `-n`, the status is `free` instead of `restarting` and nothing happens. `tend check --json` has `features.reboot` for machines that allow restarts, also when the file has a mistake, and `advisories.reboot_required` says whether one is due.
 
-A restart is due when the running kernel is gone from `/usr/lib/modules` on Arch, and when `/var/run/reboot-required` exists on Debian and Ubuntu. Debian only creates that file with a package such as `unattended-upgrades`.
+On Arch, a restart is due when the running kernel is gone from `/usr/lib/modules`. On Debian and Ubuntu, it is due when `/var/run/reboot-required` exists. Debian only creates that file with a package such as `unattended-upgrades`, so a newer kernel in `/boot` counts too, if it has the same flavour as the running one (`amd64`, `cloud-amd64`, `generic`), was installed since the machine started, and `dpkg` has finished with every package. A machine whose boot loader is set to an older kernel therefore isn't restarted again and again. A kernel that was replaced without a new version isn't noticed. In containers and on Proxmox VE, only the file counts.
 
 ## Listing Containers
 
